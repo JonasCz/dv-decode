@@ -175,7 +175,11 @@ impl TrackFormat for DvSd {
         }
     }
     fn track_bits(&self) -> u32 {
-        134_975
+        match self.system {
+            // 625-50 subcode postamble is 1200 bits instead of 1325 (IEC 61834-2 fig. 4)
+            System::Sd525_60 => 134_975,
+            System::Sd625_50 => 134_850,
+        }
     }
     fn sectors(&self) -> &'static [SectorLayout] {
         // TODO(625-50): subcode postamble differs (1200 vs 1325 bits); sector offsets are identical
