@@ -27,6 +27,7 @@ pub struct TrackSegmenter {
     max_track: u64,
     margin: u64,
     emitted: usize,
+    prev: f32,
 }
 
 impl TrackSegmenter {
@@ -48,15 +49,45 @@ impl TrackSegmenter {
             max_track: (1.25 * track_bits as f64 * sps) as u64,
             margin: (200.0 * sps) as u64,
             emitted: 0,
+            prev: 0.0,
         }
     }
 
-    /// Feed samples; completed spans are appended to `out`.
+    /// Feed raw samples (DC offset / low-frequency content does not matter: the envelope
+    /// is measured on the first difference). Completed spans are appended to `out`.
     pub fn push(&mut self, x: &[f32], out: &mut Vec<TrackSpan>) {
-        for &v in x {
-            self.acc += (v as f64) * (v as f64);
-            self.acc_n += 1;
-            self.abs += 1;
+        let mut i = 0;
+        while i < x.len() {
+            let take = (self.block - self.acc_n).min(x.len() - i);
+            let seg = &x[i..i + take];
+            // vectorizable sum of squared first differences
+            let mut acc = 0.0f32;
+            let mut prev = if self.acc_n == 0 && i == 0 { self.prev } else if i > 0 { x[i - 1] } else { self.prev };
+            if take > 0 {
+                acc += (seg[0] - prev) * (seg[0] - prev);
+                let a = &seg[..take - 1];
+                let b = &seg[1..];
+                let mut lanes = [0f32; 16];
+                let mut ca = a.chunks_exact(16);
+                let mut cb = b.chunks_exact(16);
+                for (xa, xb) in (&mut ca).zip(&mut cb) {
+                    for l in 0..16 {
+                        let d = xb[l] - xa[l];
+                        lanes[l] += d * d;
+                    }
+                }
+                for (xa, xb) in ca.remainder().iter().zip(cb.remainder()) {
+                    let d = xb - xa;
+                    lanes[0] += d * d;
+                }
+                acc += lanes.iter().sum::<f32>();
+                prev = seg[take - 1];
+            }
+            self.prev = prev;
+            self.acc += acc as f64;
+            self.acc_n += take;
+            self.abs += take as u64;
+            i += take;
             if self.acc_n == self.block {
                 let rms = (self.acc / self.block as f64).sqrt();
                 self.acc = 0.0;

@@ -14,10 +14,11 @@ struct Args {
     max_tracks: usize,
     skip_s: f64,
     verbose: bool,
+    threads: usize,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: dvrf analyze <input> [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [-v]");
+    eprintln!("usage: dvrf analyze <input> [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [-j THREADS] [-v]");
     std::process::exit(2)
 }
 
@@ -31,6 +32,7 @@ fn parse() -> (String, Args) {
     let mut max_tracks = usize::MAX;
     let mut skip_s = 0.0;
     let mut verbose = false;
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--fs" => fs = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
@@ -39,13 +41,14 @@ fn parse() -> (String, Args) {
             "--tracks" => max_tracks = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--skip" => skip_s = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "-v" => verbose = true,
+            "-j" | "--threads" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ if input.is_none() => input = Some(PathBuf::from(a)),
             _ => usage(),
         }
     }
     let input = input.unwrap_or_else(|| usage());
     let fmt = fmt.or_else(|| SampleFormat::from_path(&input)).unwrap_or(SampleFormat::S16);
-    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose })
+    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads })
 }
 
 fn main() {
@@ -137,7 +140,8 @@ fn account(t: &mut Totals, o: &TrackOutput, a: &Args) {
 
 fn analyze(a: &Args) {
     let fmt = DvSd { system: a.system };
-    let cfg = DecoderConfig::new(a.fs, fmt);
+    let mut cfg = DecoderConfig::new(a.fs, fmt);
+    cfg.threads = a.threads;
     let mut dec = Decoder::new(cfg);
     let mut src = RawFileSource::open(&a.input, a.fmt).expect("open input");
     src.seek_sample((a.skip_s * a.fs) as u64).unwrap();
@@ -146,8 +150,11 @@ fn analyze(a: &Args) {
     let mut t = Totals::default();
     let t0 = Instant::now();
     let mut samples = 0u64;
+    let mut t_read = 0u128;
     'outer: loop {
+        let tr = Instant::now();
         let n = src.read(&mut chunk).unwrap();
+        t_read += tr.elapsed().as_nanos();
         if n == 0 {
             dec.finish(&mut outs);
         } else {
@@ -199,5 +206,6 @@ fn analyze(a: &Args) {
         pf[2] / nt / 1000,
         pf[3] / nt / 1000
     );
+    println!("front end: read+convert {:.0} ms, hpf {} ms, segment {} ms, dispatch/inline {} ms", t_read as f64 / 1e6, dec.prof[0] / 1_000_000, dec.prof[1] / 1_000_000, dec.prof[2] / 1_000_000);
     println!("target {:?}", dec.read_channel().design().target);
 }

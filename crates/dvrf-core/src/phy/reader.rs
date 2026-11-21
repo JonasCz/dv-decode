@@ -104,9 +104,10 @@ pub struct SectorStats {
 
 const LEAD: isize = 12;
 
+#[derive(Clone)]
 pub struct ReadChannel {
     pub cfg: ReadConfig,
-    fmt: Box<dyn TrackFormat>,
+    fmt: std::sync::Arc<dyn TrackFormat>,
     ip: Interpolator,
     det_f: SyncDetector,
     det_d: SyncDetector,
@@ -167,7 +168,7 @@ fn syb_range(kind: SectorKind) -> std::ops::RangeInclusive<u8> {
 }
 
 impl ReadChannel {
-    pub fn new(cfg: ReadConfig, fmt: Box<dyn TrackFormat>) -> Self {
+    pub fn new(cfg: ReadConfig, fmt: std::sync::Arc<dyn TrackFormat>) -> Self {
         let det_f = SyncDetector::new(SYNC_F, cfg.sps, cfg.pw50);
         let det_d = SyncDetector::new(SYNC_D, cfg.sps, cfg.pw50);
         // bootstrap: no equalization, 7-tap Lorentzian transition response
@@ -810,8 +811,16 @@ fn fit_line(pts: &[(u32, f64)], nominal: f64) -> Option<(f64, f64)> {
             break;
         }
     }
-    if (r / nominal - 1.0).abs() > 0.01 {
+    if (r / nominal - 1.0).abs() > 0.002 {
+        // implausible rate (false anchors / too short baseline): keep the running rate and
+        // fit the offset only, from the consensus set
         r = nominal;
+        let mut offs: Vec<f64> = use_.iter().map(|(b, p)| p - b * nominal).collect();
+        if offs.is_empty() {
+            return Some((med, nominal));
+        }
+        offs.sort_by(|a, b| a.total_cmp(b));
+        p0 = offs[offs.len() / 2];
     }
     Some((p0, r))
 }

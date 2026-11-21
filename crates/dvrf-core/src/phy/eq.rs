@@ -45,6 +45,7 @@ impl EqDesign {
 }
 
 /// Accumulates normal equations for joint FSE/GPR least squares.
+#[derive(Clone)]
 pub struct LsTrainer {
     ntaps: usize,
     tlen: usize,

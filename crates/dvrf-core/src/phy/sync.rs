@@ -9,6 +9,7 @@ pub fn lorentzian(t: f64, pw50: f64) -> f64 {
 }
 
 /// Matched filter for one sync pattern.
+#[derive(Clone)]
 pub struct SyncDetector {
     tmpl: Vec<f32>,
     /// sample offset of the bit-0 instant within the template

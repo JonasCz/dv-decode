@@ -4,6 +4,7 @@ pub const TAPS: usize = 8;
 pub const PHASES: usize = 64;
 const HALF: isize = (TAPS / 2) as isize;
 
+#[derive(Clone)]
 pub struct Interpolator {
     table: Vec<[f32; TAPS]>, // PHASES + 1 rows
 }

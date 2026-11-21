@@ -21,6 +21,7 @@ pub fn transition_to_nrz(f: &[f32]) -> Vec<f32> {
     c
 }
 
+#[derive(Clone)]
 pub struct Viterbi {
     m: usize,
     ns: usize,
@@ -93,28 +94,49 @@ impl Viterbi {
     /// For new state `j` the two predecessors are `j>>1` and `(j>>1) + NS/2`, and the
     /// branch outputs are `out[j]` and `out[NS + j]` — contiguous, so the ACS vectorizes.
     fn detect_hard<const NS: usize, const NS2: usize>(&mut self, y: &[f32], bits: &mut [u8]) {
+        // H = NS/2 butterflies: predecessors j and j+H feed new states 2j (bit 0) and 2j+1 (bit 1).
+        // Branch outputs are de-interleaved so every inner loop runs over contiguous arrays.
         let n = y.len();
         let h = NS / 2;
-        let mut out = [0f32; NS2];
-        out.copy_from_slice(&self.out[..NS2]);
+        let mut oe0 = [0f32; NS];
+        let mut oo0 = [0f32; NS];
+        let mut oe1 = [0f32; NS];
+        let mut oo1 = [0f32; NS];
+        for j in 0..h {
+            oe0[j] = self.out[2 * j];
+            oo0[j] = self.out[2 * j + 1];
+            oe1[j] = self.out[NS + 2 * j];
+            oo1[j] = self.out[NS + 2 * j + 1];
+        }
         let mut pm = [0f32; NS];
         self.surv.clear();
         self.surv.resize(n, 0);
-        let mut m0 = [0f32; NS];
-        let mut m1 = [0f32; NS];
+        let mut ne = [0f32; NS];
+        let mut no = [0f32; NS];
+        let mut de = [false; NS];
+        let mut dd = [false; NS];
         for k in 0..n {
             let yk = y[k];
-            for j in 0..NS {
-                let e0 = yk - out[j];
-                let e1 = yk - out[NS + j];
-                m0[j] = pm[j >> 1] + e0 * e0;
-                m1[j] = pm[(j >> 1) + h] + e1 * e1;
+            for j in 0..h {
+                let (a0, a1) = (pm[j], pm[j + h]);
+                let e00 = yk - oe0[j];
+                let e01 = yk - oe1[j];
+                let e10 = yk - oo0[j];
+                let e11 = yk - oo1[j];
+                let me0 = a0 + e00 * e00;
+                let me1 = a1 + e01 * e01;
+                let mo0 = a0 + e10 * e10;
+                let mo1 = a1 + e11 * e11;
+                de[j] = me1 < me0;
+                dd[j] = mo1 < mo0;
+                ne[j] = me0.min(me1);
+                no[j] = mo0.min(mo1);
             }
             let mut word: u128 = 0;
-            for j in 0..NS {
-                let d = m1[j] < m0[j];
-                pm[j] = if d { m1[j] } else { m0[j] };
-                word |= (d as u128) << j;
+            for j in 0..h {
+                pm[2 * j] = ne[j];
+                pm[2 * j + 1] = no[j];
+                word |= ((de[j] as u128) << (2 * j)) | ((dd[j] as u128) << (2 * j + 1));
             }
             self.surv[k] = word;
             if k & 31 == 31 {
@@ -124,6 +146,7 @@ impl Viterbi {
                 }
             }
         }
+        let _ = NS2;
         let mut s = 0;
         for j in 1..NS {
             if pm[j] < pm[s] {

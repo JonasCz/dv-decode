@@ -6,6 +6,15 @@
 //! Bootstrap: until the equalizer/target have been trained, track spans are buffered;
 //! once training converges they are decoded again with the trained channel, so no
 //! track is lost to the start-up phase.
+//!
+//! Parallelism: after bootstrap, head passes are independent, so they are decoded by a
+//! pool of worker threads, each with its own clone of the trained read channel (which
+//! keeps adapting independently). Output order is restored before returning.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread::JoinHandle;
 
 use crate::format::{DvSd, TrackFormat};
 use crate::phy::hpf::Biquad;
@@ -23,6 +32,7 @@ pub struct TrackOutput {
     pub track: DecodedTrack,
 }
 
+#[derive(Clone)]
 pub struct DecoderConfig {
     pub sample_rate: f64,
     pub format: DvSd,
@@ -32,6 +42,8 @@ pub struct DecoderConfig {
     pub hpf_hz: f64,
     /// Max tracks to hold back while bootstrapping.
     pub bootstrap_tracks: usize,
+    /// Worker threads for track decoding (1 = decode inline).
+    pub threads: usize,
 }
 
 impl DecoderConfig {
@@ -43,13 +55,43 @@ impl DecoderConfig {
             ecc: DecodeOptions::default(),
             hpf_hz: 150e3,
             bootstrap_tracks: 16,
+            threads: 1,
         }
     }
 }
 
+struct Job {
+    index: u64,
+    span: TrackSpan,
+    /// raw samples including `pre` samples of high-pass pre-roll
+    samples: Vec<f32>,
+    pre: usize,
+}
+
+/// High-pass a span (with `pre` samples of pre-roll that are dropped afterwards).
+fn filtered(raw: &[f32], pre: usize, hpf_hz: f64, fs: f64) -> Vec<f32> {
+    let mut v = raw.to_vec();
+    let mut f = Biquad::highpass(hpf_hz, fs);
+    // start the filter at the first sample's level to avoid a step transient
+    if let Some(&x0) = v.first() {
+        for x in v.iter_mut() {
+            *x -= x0;
+        }
+    }
+    f.process(&mut v);
+    v.drain(..pre);
+    v
+}
+
+struct Pool {
+    tx: Option<SyncSender<Job>>,
+    rx: Receiver<TrackOutput>,
+    handles: Vec<JoinHandle<()>>,
+    in_flight: usize,
+}
+
 pub struct Decoder {
     cfg: DecoderConfig,
-    hpf: Biquad,
     seg: TrackSegmenter,
     rc: ReadChannel,
     hist: Vec<f32>,
@@ -58,29 +100,63 @@ pub struct Decoder {
     pending: Vec<(u64, TrackSpan, Vec<f32>)>,
     next_index: u64,
     keep: usize,
+    preroll: usize,
+    pool: Option<Pool>,
+    reorder: BTreeMap<u64, TrackOutput>,
+    next_out: u64,
+    /// Front-end profiling (ns): hpf, segmentation, dispatch.
+    pub prof: [u64; 3],
+}
+
+fn finish_track(ecc: &DecodeOptions, index: u64, span: TrackSpan, report: TrackReport, blocks: Vec<RawSyncBlock>) -> TrackOutput {
+    let mut track = DecodedTrack::from_blocks(&blocks);
+    track.decode(ecc);
+    TrackOutput { index, span, report, blocks, track }
 }
 
 impl Decoder {
     pub fn new(cfg: DecoderConfig) -> Self {
         let sps = cfg.read.sps;
         let seg = TrackSegmenter::new(sps, cfg.format.track_bits());
-        let rc = ReadChannel::new(cfg.read.clone(), Box::new(cfg.format));
-        let hpf = Biquad::highpass(cfg.hpf_hz, cfg.sample_rate);
+        let rc = ReadChannel::new(cfg.read.clone(), Arc::new(cfg.format));
         let keep = (2.5 * cfg.format.track_bits() as f64 * sps) as usize;
-        Decoder { cfg, hpf, seg, rc, hist: Vec::new(), base: 0, spans: Vec::new(), pending: Vec::new(), next_index: 0, keep }
+        let preroll = (40e-6 * cfg.sample_rate) as usize;
+        Decoder {
+            cfg,
+            seg,
+            rc,
+            hist: Vec::new(),
+            base: 0,
+            spans: Vec::new(),
+            pending: Vec::new(),
+            next_index: 0,
+            keep,
+            preroll,
+            pool: None,
+            reorder: BTreeMap::new(),
+            next_out: 0,
+            prof: [0; 3],
+        }
     }
 
+    /// The master read channel (bootstrap / single-threaded decoding).
     pub fn read_channel(&self) -> &ReadChannel {
         &self.rc
     }
 
     /// Feed samples. Decoded tracks are appended to `out` in input order.
     pub fn push(&mut self, x: &[f32], out: &mut Vec<TrackOutput>) {
-        let start = self.hist.len();
+        let t0 = std::time::Instant::now();
         self.hist.extend_from_slice(x);
-        self.hpf.process(&mut self.hist[start..]);
-        self.seg.push(&self.hist[start..], &mut self.spans);
-        self.drain(out);
+        let t1 = std::time::Instant::now();
+        self.seg.push(x, &mut self.spans);
+        let t2 = std::time::Instant::now();
+        self.drain();
+        self.prof[0] += (t1 - t0).as_nanos() as u64;
+        self.prof[1] += (t2 - t1).as_nanos() as u64;
+        self.prof[2] += t2.elapsed().as_nanos() as u64;
+        self.collect(false);
+        self.emit(out);
         if self.hist.len() > 2 * self.keep {
             let drop = self.hist.len() - self.keep;
             self.hist.drain(..drop);
@@ -88,58 +164,137 @@ impl Decoder {
         }
     }
 
-    /// Flush at end of input.
+    /// Flush at end of input (waits for all workers).
     pub fn finish(&mut self, out: &mut Vec<TrackOutput>) {
         self.seg.finish(&mut self.spans);
-        self.drain(out);
+        self.drain();
         if !self.pending.is_empty() {
-            self.flush_pending(out);
+            self.flush_pending();
+        }
+        if let Some(p) = self.pool.as_mut() {
+            p.tx.take();
+        }
+        self.collect(true);
+        if let Some(p) = self.pool.take() {
+            for h in p.handles {
+                let _ = h.join();
+            }
+        }
+        self.emit(out);
+    }
+
+    fn emit(&mut self, out: &mut Vec<TrackOutput>) {
+        while let Some(o) = self.reorder.remove(&self.next_out) {
+            self.next_out += 1;
+            out.push(o);
         }
     }
 
-    fn drain(&mut self, out: &mut Vec<TrackOutput>) {
+    fn collect(&mut self, all: bool) {
+        let Some(p) = self.pool.as_mut() else { return };
+        loop {
+            let r = if all && p.in_flight > 0 { p.rx.recv().ok() } else { p.rx.try_recv().ok() };
+            match r {
+                Some(o) => {
+                    p.in_flight -= 1;
+                    self.reorder.insert(o.index, o);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn start_pool(&mut self) {
+        if self.cfg.threads <= 1 || self.pool.is_some() {
+            return;
+        }
+        let n = self.cfg.threads;
+        let (jtx, jrx) = sync_channel::<Job>(2 * n);
+        let (rtx, rrx) = sync_channel::<TrackOutput>(4 * n);
+        let jrx = Arc::new(std::sync::Mutex::new(jrx));
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let mut rc = self.rc.clone();
+            let jrx = jrx.clone();
+            let rtx = rtx.clone();
+            let ecc = self.cfg.ecc.clone();
+            let (hpf_hz, fs) = (self.cfg.hpf_hz, self.cfg.sample_rate);
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    let job = { jrx.lock().unwrap().recv() };
+                    let Ok(job) = job else { break };
+                    let mut blocks = Vec::new();
+                    let v = filtered(&job.samples, job.pre, hpf_hz, fs);
+                    let report = rc.read_track(&v, &mut blocks);
+                    let o = finish_track(&ecc, job.index, job.span, report, blocks);
+                    if rtx.send(o).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.pool = Some(Pool { tx: Some(jtx), rx: rrx, handles, in_flight: 0 });
+    }
+
+    fn drain(&mut self) {
         let spans = std::mem::take(&mut self.spans);
         for sp in spans {
             if sp.start < self.base {
                 continue;
             }
-            let s = (sp.start - self.base) as usize;
+            let s0 = (sp.start - self.base) as usize;
             let e = ((sp.end - self.base) as usize).min(self.hist.len());
+            // high-pass pre-roll so the filter has settled at the span start
+            let s = s0.saturating_sub(self.preroll);
+            let pre = s0 - s;
             let idx = self.next_index;
             self.next_index += 1;
             if !self.rc.is_trained() {
                 // decode (this trains), and keep the samples for a second pass
                 let mut blocks = Vec::new();
-                self.rc.read_track(&self.hist[s..e], &mut blocks);
-                self.pending.push((idx, sp, self.hist[s..e].to_vec()));
+                let v = filtered(&self.hist[s..e], pre, self.cfg.hpf_hz, self.cfg.sample_rate);
+                self.rc.read_track(&v, &mut blocks);
+                self.pending.push((idx, sp, v));
                 if self.rc.is_trained() || self.pending.len() >= self.cfg.bootstrap_tracks {
-                    self.flush_pending(out);
+                    self.flush_pending();
                 }
                 continue;
             }
-            let o = self.decode_span(idx, sp, s, e);
-            out.push(o);
+            if self.pool.is_none() && self.cfg.threads > 1 {
+                self.start_pool();
+            }
+            if self.pool.is_some() {
+                // keep the result queue drained so workers never block on send
+                self.collect(false);
+                let p = self.pool.as_mut().unwrap();
+                let job = Job { index: idx, span: sp, samples: self.hist[s..e].to_vec(), pre };
+                p.in_flight += 1;
+                // blocks when the job queue is full (backpressure); results are drained
+                // concurrently by the bounded result channel being large enough
+                while p.in_flight > 6 * self.cfg.threads {
+                    if let Ok(o) = p.rx.recv() {
+                        p.in_flight -= 1;
+                        self.reorder.insert(o.index, o);
+                    }
+                }
+                p.tx.as_ref().unwrap().send(job).expect("worker pool died");
+            } else {
+                let mut blocks = Vec::new();
+                let v = filtered(&self.hist[s..e], pre, self.cfg.hpf_hz, self.cfg.sample_rate);
+                let report = self.rc.read_track(&v, &mut blocks);
+                let o = finish_track(&self.cfg.ecc, idx, sp, report, blocks);
+                self.reorder.insert(idx, o);
+            }
         }
     }
 
-    fn flush_pending(&mut self, out: &mut Vec<TrackOutput>) {
+    fn flush_pending(&mut self) {
         let pend = std::mem::take(&mut self.pending);
         for (idx, sp, samples) in pend {
             let mut blocks = Vec::new();
             let report = self.rc.read_track(&samples, &mut blocks);
-            out.push(self.finish_track(idx, sp, report, blocks));
+            let o = finish_track(&self.cfg.ecc, idx, sp, report, blocks);
+            self.reorder.insert(idx, o);
         }
-    }
-
-    fn decode_span(&mut self, idx: u64, sp: TrackSpan, s: usize, e: usize) -> TrackOutput {
-        let mut blocks = Vec::new();
-        let report = self.rc.read_track(&self.hist[s..e], &mut blocks);
-        self.finish_track(idx, sp, report, blocks)
-    }
-
-    fn finish_track(&self, index: u64, span: TrackSpan, report: TrackReport, blocks: Vec<RawSyncBlock>) -> TrackOutput {
-        let mut track = DecodedTrack::from_blocks(&blocks);
-        track.decode(&self.cfg.ecc);
-        TrackOutput { index, span, report, blocks, track }
     }
 }
