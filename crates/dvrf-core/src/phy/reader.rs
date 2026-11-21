@@ -126,6 +126,8 @@ pub struct ReadChannel {
     last_mse: f32,
     soft_now: bool,
     sector_off: [Option<f64>; 3],
+    /// Train on every track (used for extra bootstrap passes).
+    pub force_train: bool,
     /// Profiling accumulators (ns): interp, eq, viterbi, post (deframe+checks), calls.
     pub prof: [u64; 5],
 }
@@ -198,6 +200,7 @@ impl ReadChannel {
             last_mse: 0.0,
             soft_now: true,
             sector_off: [None; 3],
+            force_train: false,
             prof: [0; 5],
         }
     }
@@ -224,7 +227,7 @@ impl ReadChannel {
         // 1. Video sector first: it has ~150 syncs, so a median-robust fit is reliable.
         //    Afterwards audio/subcode are located relative to it via the nominal layout.
         let min_dist = 40.0 * sps;
-        let training = !self.trained || self.tracks_seen % 8 == 0;
+        let training = self.force_train || !self.trained || self.tracks_seen % 8 == 0;
         let mut anchors: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut hits: Vec<SyncHit> = Vec::new();
         let mut vfit = None;
@@ -437,7 +440,7 @@ impl ReadChannel {
         }
         // 5. retrain
         self.tracks_seen += 1;
-        if training && self.trainer.count > if self.trained { 30_000 } else { 12_000 } {
+        if training && self.trainer.count > if self.trained { 30_000 } else { 12_000 } && !self.force_train {
             if let Some(d) = self.trainer.solve() {
                 self.set_design(d);
                 self.trained = true;
@@ -445,6 +448,22 @@ impl ReadChannel {
             self.trainer.decay(0.3);
         }
         rep
+    }
+
+    /// Solve the accumulated training statistics now (end of a forced training pass).
+    pub fn retrain_now(&mut self) -> bool {
+        if self.trainer.count < 5_000 {
+            return false;
+        }
+        let ok = if let Some(d) = self.trainer.solve() {
+            self.set_design(d);
+            self.trained = true;
+            true
+        } else {
+            false
+        };
+        self.trainer.decay(0.3);
+        ok
     }
 
     fn set_design(&mut self, d: EqDesign) {

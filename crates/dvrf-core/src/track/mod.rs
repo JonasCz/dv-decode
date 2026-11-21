@@ -146,7 +146,8 @@ impl Sector {
                 trials[nt] = cand.len();
                 nt += 1;
             }
-            for f in [r - 2, r - 4, r - 6, 2, 0] {
+            let subsets: &[usize] = if opts.soft_outer { &[r - 2, r - 4, r - 6, 2, 0] } else { &[0] };
+            for &f in subsets {
                 if f < cand.len() && nt < trials.len() {
                     trials[nt] = f;
                     nt += 1;
@@ -214,11 +215,13 @@ pub struct DecodeOptions {
     /// Enable reliability-guided erasure attempts on inner failures.
     pub inner_erasure_trials: bool,
     pub iterations: usize,
+    /// Use per-byte reliabilities to choose outer-code erasures (vs. whole-row erasures).
+    pub soft_outer: bool,
 }
 
 impl Default for DecodeOptions {
     fn default() -> Self {
-        DecodeOptions { inner_max_errors: 4, inner_erasure_trials: true, iterations: 4 }
+        DecodeOptions { inner_max_errors: 4, inner_erasure_trials: true, iterations: 4, soft_outer: true }
     }
 }
 

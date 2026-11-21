@@ -290,6 +290,18 @@ impl Decoder {
 
     fn flush_pending(&mut self) {
         let pend = std::mem::take(&mut self.pending);
+        // extra training passes over the buffered tracks: each pass decodes more blocks
+        // cleanly with the improved channel, giving more (and better) training data
+        for _ in 0..2 {
+            self.rc.force_train = true;
+            let mut blocks = Vec::new();
+            for (_, _, samples) in pend.iter() {
+                blocks.clear();
+                self.rc.read_track(samples, &mut blocks);
+            }
+            self.rc.force_train = false;
+            self.rc.retrain_now();
+        }
         for (idx, sp, samples) in pend {
             let mut blocks = Vec::new();
             let report = self.rc.read_track(&samples, &mut blocks);

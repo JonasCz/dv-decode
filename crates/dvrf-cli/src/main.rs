@@ -16,6 +16,9 @@ struct Args {
     verbose: bool,
     threads: usize,
     output: Option<PathBuf>,
+    snr_db: Option<f64>,
+    no_chase: bool,
+    no_soft_outer: bool,
 }
 
 fn usage() -> ! {
@@ -34,6 +37,9 @@ fn parse() -> (String, Args) {
     let mut skip_s = 0.0;
     let mut verbose = false;
     let mut output = None;
+    let mut snr_db = None;
+    let mut no_chase = false;
+    let mut no_soft_outer = false;
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -43,6 +49,9 @@ fn parse() -> (String, Args) {
             "--tracks" => max_tracks = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--skip" => skip_s = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "-v" => verbose = true,
+            "--snr" => snr_db = it.next().and_then(|v| v.parse().ok()),
+            "--no-chase" => no_chase = true,
+            "--no-soft-outer" => no_soft_outer = true,
             "-o" => output = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-j" | "--threads" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ if input.is_none() => input = Some(PathBuf::from(a)),
@@ -51,7 +60,7 @@ fn parse() -> (String, Args) {
     }
     let input = input.unwrap_or_else(|| usage());
     let fmt = fmt.or_else(|| SampleFormat::from_path(&input)).unwrap_or(SampleFormat::S16);
-    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads, output })
+    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads, output, snr_db, no_chase, no_soft_outer })
 }
 
 fn main() {
@@ -149,6 +158,8 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     let fmt = DvSd { system: a.system };
     let mut cfg = DecoderConfig::new(a.fs, fmt);
     cfg.threads = a.threads;
+    cfg.ecc.inner_erasure_trials = !a.no_chase;
+    cfg.ecc.soft_outer = !a.no_soft_outer;
     let mut dec = Decoder::new(cfg);
     let mut src = RawFileSource::open(&a.input, a.fmt).expect("open input");
     src.seek_sample((a.skip_s * a.fs) as u64).unwrap();
@@ -182,10 +193,21 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     let t0 = Instant::now();
     let mut samples = 0u64;
     let mut t_read = 0u128;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     'outer: loop {
         let tr = Instant::now();
         let n = src.read(&mut chunk).unwrap();
         t_read += tr.elapsed().as_nanos();
+        if let Some(snr) = a.snr_db {
+            // white Gaussian noise relative to the chunk's AC RMS (simulates a worse tape)
+            let c = &mut chunk[..n];
+            let mean = c.iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
+            let rms = (c.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n.max(1) as f64).sqrt();
+            let sigma = (rms * 10f64.powf(-snr / 20.0)) as f32;
+            for v in c.iter_mut() {
+                *v += sigma * gauss(&mut rng);
+            }
+        }
         if n == 0 {
             dec.finish(&mut outs);
         } else {
@@ -253,4 +275,15 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     );
     println!("front end: read+convert {:.0} ms, hpf {} ms, segment {} ms, dispatch/inline {} ms", t_read as f64 / 1e6, dec.prof[0] / 1_000_000, dec.prof[1] / 1_000_000, dec.prof[2] / 1_000_000);
     println!("target {:?}", dec.read_channel().design().target);
+}
+
+fn gauss(s: &mut u64) -> f32 {
+    let mut u = || {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        ((*s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let (u1, u2) = (u(), u());
+    ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
 }

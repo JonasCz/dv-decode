@@ -28,6 +28,9 @@ pub struct TrackSegmenter {
     margin: u64,
     emitted: usize,
     prev: f32,
+    floor: f64,
+    track_len: Option<f64>,
+    gap_len: Option<f64>,
 }
 
 impl TrackSegmenter {
@@ -47,9 +50,12 @@ impl TrackSegmenter {
             gap_start: 0,
             min_track: (0.80 * track_bits as f64 * sps) as u64,
             max_track: (1.25 * track_bits as f64 * sps) as u64,
-            margin: (200.0 * sps) as u64,
+            margin: (600.0 * sps) as u64,
             emitted: 0,
             prev: 0.0,
+            floor: 0.0,
+            track_len: None,
+            gap_len: None,
         }
     }
 
@@ -105,11 +111,14 @@ impl TrackSegmenter {
                 let mut w = self.warm.clone();
                 w.sort_by(|a, b| a.total_cmp(b));
                 self.level = w[w.len() * 3 / 4];
+                self.floor = (w[2] * 1.2).min(0.3 * self.level);
             }
             return;
         }
-        let low = rms < 0.35 * self.level;
-        let high = rms > 0.55 * self.level;
+        // thresholds between the gap floor and the signal level (robust to a raised noise floor)
+        let span = (self.level - self.floor).max(1e-12);
+        let low = rms < self.floor + 0.35 * span;
+        let high = rms > self.floor + 0.55 * span;
         if self.in_track {
             if high {
                 self.level += 0.002 * (rms - self.level);
@@ -120,12 +129,23 @@ impl TrackSegmenter {
                 }
                 self.low_run += 1;
                 let len = self.gap_start.saturating_sub(self.track_start);
-                if self.low_run >= 3 && len >= self.min_track {
+                // a head-switch gap is ~40 blocks long; require a sustained low level, and once
+                // the track length is known, only accept gaps close to it
+                let min_len = match self.track_len {
+                    Some(t) => (0.96 * t) as u64,
+                    None => self.min_track,
+                };
+                if self.low_run >= 6 && len >= min_len {
                     out.push(TrackSpan {
                         start: self.track_start.saturating_sub(self.margin),
                         end: self.gap_start + self.margin,
                     });
                     self.emitted += 1;
+                    self.track_len = Some(match self.track_len {
+                        Some(t) if (len as f64 - t).abs() < 0.05 * t => t + 0.1 * (len as f64 - t),
+                        Some(t) => t,
+                        None => len as f64,
+                    });
                     self.in_track = false;
                 } else if self.low_run >= 8 && self.emitted == 0 {
                     // first gap after start-up: we began mid-track; emit the partial head
@@ -139,16 +159,43 @@ impl TrackSegmenter {
             } else {
                 self.low_run = 0;
             }
-            if self.in_track && pos - self.track_start > self.max_track {
-                // no gap found (overlapping heads / dual channel): cut at nominal length
-                out.push(TrackSpan { start: self.track_start.saturating_sub(self.margin), end: pos });
+            // flywheel: no gap where one was expected -> cut at the learned track length
+            let limit = match self.track_len {
+                Some(t) => (t * 1.03) as u64,
+                None => self.max_track,
+            };
+            if self.in_track && pos - self.track_start > limit {
+                let tl = self.track_len.map(|t| t as u64).unwrap_or(limit);
+                let gl = self.gap_len.map(|g| g as u64).unwrap_or(0);
+                let end = self.track_start + tl;
+                out.push(TrackSpan { start: self.track_start.saturating_sub(self.margin), end: end + self.margin });
                 self.emitted += 1;
-                self.track_start = pos;
+                self.track_start = end + gl;
+                self.low_run = 0;
             }
-        } else if high {
-            self.in_track = true;
-            self.low_run = 0;
-            self.track_start = pos - self.block as u64;
+        } else {
+            if low {
+                self.floor += 0.02 * (rms - self.floor);
+            }
+            let glen = pos - self.gap_start;
+            let expected_gap = self.gap_len.unwrap_or(f64::INFINITY);
+            // leave the gap on signal, or (flywheel) when the learned gap length has passed
+            // and the level is at least mid-way
+            let mid = rms > self.floor + 0.45 * span;
+            if high || (mid && glen as f64 > expected_gap * 1.15) || glen as f64 > expected_gap * 2.0 {
+                self.in_track = true;
+                self.low_run = 0;
+                let start = pos - self.block as u64;
+                if self.emitted > 1 {
+                    let g = (start - self.gap_start) as f64;
+                    self.gap_len = Some(match self.gap_len {
+                        Some(e) if (g - e).abs() < 0.5 * e => e + 0.1 * (g - e),
+                        Some(e) => e,
+                        None => g,
+                    });
+                }
+                self.track_start = start;
+            }
         }
     }
 
