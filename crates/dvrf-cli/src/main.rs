@@ -4,6 +4,7 @@ use std::time::Instant;
 use dvrf_core::format::{DvSd, System, TrackFormat};
 use dvrf_core::phy::hpf::Biquad;
 use dvrf_core::phy::{ReadChannel, ReadConfig, TrackSegmenter, TrackSpan};
+use dvrf_core::track::{DecodeOptions, DecodedTrack, RowStatus};
 use dvrf_io::source::{RawFileSource, SampleFormat};
 
 struct Args {
@@ -78,6 +79,9 @@ fn analyze(a: &Args) {
     let t0 = Instant::now();
     let mut samples_done = 0u64;
     let mut tot = [0usize; 4];
+    let opts = DecodeOptions::default();
+    let mut vt = [0usize; 6]; // rows, clean, inner-corr, outer-corr, failed, tracks fully ok
+    let mut at = [0usize; 3];
     'outer: loop {
         let n = src.read(&mut chunk).unwrap();
         if n == 0 {
@@ -97,16 +101,55 @@ fn analyze(a: &Args) {
             blocks.clear();
             let rep = rc.read_track(&hist[s..e], &mut blocks);
             ntracks += 1;
+            let mut dt = DecodedTrack::from_blocks(&blocks);
+            let before = dt.video.data.clone();
+            dt.decode(&opts);
+            if std::env::var("DVRF_ERRMAP").is_ok() {
+                for (i, st) in dt.video.status.iter().enumerate() {
+                    if *st != RowStatus::OuterCorrected { continue; }
+                    let diffs: Vec<usize> = (0..85).filter(|&c| before[i][c] != dt.video.data[i][c]).collect();
+                    let rel: Vec<String> = diffs.iter().map(|&c| format!("{:.1}", dt.video.rel[i][c].min(99.0))).collect();
+                    let srel: f32 = { let mut v = blocks.iter().find(|b| b.kind == dvrf_core::format::SectorKind::Video && b.syb == 19 + i as u8).map(|b| b.rel[5..90].to_vec()).unwrap_or_default(); v.sort_by(|a,b| a.total_cmp(b)); v.get(v.len()/2).copied().unwrap_or(0.0) };
+                    println!("   outer-fixed syb {:3}: {} byte errs at {:?} (median row rel {:.2})", 19 + i, diffs.len(), diffs, srel);
+                    let _ = rel;
+                }
+            }
+            let mut fails = 0;
+            for st in dt.video.status.iter() {
+                vt[0] += 1;
+                match st {
+                    RowStatus::Clean => vt[1] += 1,
+                    RowStatus::InnerCorrected(_) => vt[2] += 1,
+                    RowStatus::OuterCorrected => vt[3] += 1,
+                    _ => { vt[4] += 1; fails += 1; }
+                }
+            }
+            if fails == 0 { vt[5] += 1; }
+            if std::env::var("DVRF_DEBUG").is_ok() && fails > 0 && rc.is_trained() {
+                for (i, st) in dt.video.status.iter().enumerate() {
+                    if st.good() { continue; }
+                    let syb = 19 + i as u8;
+                    if let Some(b) = blocks.iter().find(|b| b.kind == dvrf_core::format::SectorKind::Video && b.syb == syb) {
+                        let low = b.rel[5..90].iter().filter(|r| **r < 1.0).count();
+                        let mut fl = String::new();
+                        for c in 0..17 { let m = b.rel[5+c*5..10+c*5].iter().cloned().fold(f32::INFINITY, f32::min); fl.push(if m < 0.5 {'X'} else if m < 2.0 {'x'} else {'.'}); }
+                        println!("   bad syb {syb:3} {:?} pos {:.1} score {:.2} id {:?} low-rel bytes {low:2} map {fl}", st, b.pos, b.sync_score, b.id_status);
+                    } else { println!("   bad syb {syb:3} no block"); }
+                }
+            }
+            at[0] += dt.audio.rows; at[1] += dt.audio.good_rows();
+            if dt.audio.good_rows() == dt.audio.rows { at[2] += 1; }
             tot[0] += rep.video.expected;
             tot[1] += rep.video.clean;
             tot[2] += rep.audio.clean + rep.subcode.clean;
             tot[3] += rep.audio.expected + rep.subcode.expected;
             if a.verbose || ntracks <= 20 || ntracks % 100 == 0 {
                 println!(
-                    "track {:5} @{:.4}s len {:6}: hits {:3} | A {:2}/{:2} id{:2} | V {:3}/{:3} id{:3} found{:3} | S {:2}/{:2} | mse {:.4} sps {:.5} {}",
+                    "track {:5} @{:.4}s len {:6} trp {:?} seq {:?} Vgood {:3} Agood {:2} outerfix {:4}: hits {:3} | A {:2}/{:2} id{:2} | V {:3}/{:3} id{:3} found{:3} | S {:2}/{:2} | mse {:.4} sps {:.5} {}",
                     ntracks,
                     (sp.start + skip) as f64 / a.fs,
                     e - s,
+                    dt.track_pair, dt.seq, dt.video.good_rows(), dt.audio.good_rows(), dt.video.outer_fixes,
                     rep.sync_hits,
                     rep.audio.clean,
                     rep.audio.expected,
@@ -148,6 +191,10 @@ fn analyze(a: &Args) {
         el,
         samples_done as f64 / a.fs,
         samples_done as f64 / a.fs / el
+    );
+    println!(
+        "video rows {}: clean {} inner-corrected {} outer-corrected {} FAILED {} | tracks with complete video {}/{} | audio rows ok {}/{} complete {}",
+        vt[0], vt[1], vt[2], vt[3], vt[4], vt[5], ntracks, at[1], at[0], at[2]
     );
     let d = rc.design();
     println!("target {:?}", d.target);

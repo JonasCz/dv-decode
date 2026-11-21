@@ -120,6 +120,7 @@ pub struct ReadChannel {
     bits: Vec<u8>,
     relb: Vec<f32>,
     mse_acc: (f64, usize),
+    last_mse: f32,
 }
 
 fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
@@ -187,6 +188,7 @@ impl ReadChannel {
             bits: Vec::new(),
             relb: Vec::new(),
             mse_acc: (0.0, 0),
+            last_mse: 0.0,
         }
     }
 
@@ -256,28 +258,98 @@ impl ReadChannel {
                 _ => &mut rep.subcode,
             };
             let mut stats = SectorStats::default();
-            for syb in syb_range(kind) {
-                let bp = bitpos(kind, syb).unwrap();
-                let pred = p0 + bp as f64 * r;
-                if pred < 0.0 || pred + 800.0 * r > len {
+            // phase 1: locate every expected sync block
+            let det = if kind == SectorKind::Subcode { &self.det_d } else { &self.det_f };
+            let mut locs: Vec<(u8, f64, f64, f32)> = Vec::new(); // syb, bitpos, pos, score
+            // flywheel: search around the fit plus the most recent measured residual,
+            // seeded at the strongest anchor and run outward in both directions.
+            let sybs: Vec<u8> = syb_range(kind).collect();
+            let bps: Vec<f64> = sybs.iter().map(|&s| bitpos(kind, s).unwrap() as f64).collect();
+            let mut found: Vec<Option<(f64, f32)>> = vec![None; sybs.len()];
+            let valid: Vec<bool> = bps.iter().map(|&bp| {
+                let pred = p0 + bp * r;
+                pred >= 0.0 && pred + 800.0 * r <= len
+            }).collect();
+            // seed: block closest to the anchor median
+            let seed = {
+                let mut best = (0usize, f64::INFINITY);
+                for &(abp, apos) in anchors[si].iter() {
+                    let res = (apos - (p0 + abp as f64 * r)).abs();
+                    if let Some(i) = bps.iter().position(|&b| b == abp as f64) {
+                        if res < best.1 && valid[i] {
+                            best = (i, res);
+                        }
+                    }
+                }
+                best.0
+            };
+            for dir in [1isize, -1] {
+                let mut resid = 0.0f64;
+                let mut i = seed as isize;
+                if dir == -1 {
+                    i -= 1;
+                    if let Some(Some((p, _))) = found.get(seed) {
+                        resid = p - (p0 + bps[seed] * r);
+                    }
+                }
+                while i >= 0 && (i as usize) < sybs.len() {
+                    let iu = i as usize;
+                    if valid[iu] {
+                        let pred = p0 + bps[iu] * r + resid;
+                        let hit = det.best_in(x, pred - 2.5 * r, pred + 2.5 * r);
+                        if let Some(SyncHit { pos, score }) = hit {
+                            if score.abs() > 0.45 {
+                                found[iu] = Some((pos, score.abs()));
+                                resid = pos - (p0 + bps[iu] * r);
+                            }
+                        }
+                    }
+                    i += dir;
+                }
+            }
+            for i in 0..sybs.len() {
+                if !valid[i] {
                     continue;
                 }
+                match found[i] {
+                    Some((pos, sc)) => locs.push((sybs[i], bps[i], pos, sc)),
+                    None => locs.push((sybs[i], bps[i], p0 + bps[i] * r, 0.0)),
+                }
+            }
+            // unmeasured blocks: interpolate the residual (pos - fit) of measured neighbours
+            let resid: Vec<Option<f64>> = locs.iter().map(|l| (l.3 > 0.0).then(|| l.2 - (p0 + l.1 * r))).collect();
+            for i in 0..locs.len() {
+                if resid[i].is_some() {
+                    continue;
+                }
+                let prev = (0..i).rev().find_map(|j| resid[j].map(|v| (j, v)));
+                let next = (i + 1..locs.len()).find_map(|j| resid[j].map(|v| (j, v)));
+                let rr = match (prev, next) {
+                    (Some((j0, v0)), Some((j1, v1))) => {
+                        let t = (locs[i].1 - locs[j0].1) / (locs[j1].1 - locs[j0].1);
+                        v0 + t * (v1 - v0)
+                    }
+                    (Some((_, v)), None) | (None, Some((_, v))) => v,
+                    _ => 0.0,
+                };
+                locs[i].2 = p0 + locs[i].1 * r + rr;
+            }
+            // phase 2: decode each block with its local rate (to the next sync)
+            for i in 0..locs.len() {
+                let (syb, bp, pos, score) = locs[i];
                 stats.expected += 1;
                 let nb = nbytes_of(kind, syb);
-                // refine with local sync search (±3 bits)
-                let det = if kind == SectorKind::Subcode { &self.det_d } else { &self.det_f };
-                let hit = det.best_in(x, pred - 3.0 * r, pred + 3.0 * r);
-                let (pos, score) = match hit {
-                    Some(SyncHit { pos, score }) if score.abs() > 0.4 => (pos, score.abs()),
-                    _ => (pred, 0.0),
-                };
-                let mut blk = self.decode_block(x, pos, r, nb, kind, syb, training);
-                if !blk.inner_clean && score > 0.0 && (pos - pred).abs() > 0.3 * r {
-                    // try the predicted position as well
-                    let b2 = self.decode_block(x, pred, r, nb, kind, syb, training);
-                    if b2.inner_clean || (b2.id_status == IdStatus::Ok && blk.id_status != IdStatus::Ok) {
-                        blk = b2;
+                let mut rl = r;
+                if i + 1 < locs.len() {
+                    let (_, bp1, pos1, _) = locs[i + 1];
+                    let cand = (pos1 - pos) / (bp1 - bp);
+                    if (cand / r - 1.0).abs() < 0.004 {
+                        rl = cand;
                     }
+                }
+                let mut blk = self.decode_refined(x, pos, rl, nb, kind, syb, training);
+                if std::env::var("DVRF_LOC").is_ok() && kind == SectorKind::Video && syb >= 150 {
+                    eprintln!("  syb {syb} bp {bp} pred {:.1} pos {:.1} score {:.2} rl {:.5} id {:?} idsyb {} clean {}", p0 + bp * r, pos, score, rl, blk.id_status, blk.id[1], blk.inner_clean);
                 }
                 blk.sync_score = score;
                 if score > 0.0 {
@@ -321,6 +393,89 @@ impl ReadChannel {
         self.design = d;
     }
 
+    /// Decode with decision-directed timing refinement: estimate phase offset and drift
+    /// from the equalizer residual, re-sample and re-detect while it improves.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_refined(&mut self, x: &[f32], pos: f64, r: f64, nbytes: usize, kind: SectorKind, syb: u8, train: bool) -> RawSyncBlock {
+        let (mut pos, mut r) = (pos, r);
+        let mut best = self.decode_block(x, pos, r, nbytes, kind, syb, false);
+        let mut best_mse = self.last_mse;
+        for _ in 0..3 {
+            if best.inner_clean || !self.trained {
+                break;
+            }
+            let (alpha, beta) = self.timing_estimate();
+            let nbits = (nbytes / 3 * 25) as f64;
+            if alpha.abs() < 0.02 && (beta * nbits).abs() < 0.02 {
+                break;
+            }
+            pos -= alpha * r;
+            r *= 1.0 - beta;
+            let b = self.decode_block(x, pos, r, nbytes, kind, syb, false);
+            if b.inner_clean || self.last_mse < best_mse {
+                best_mse = self.last_mse;
+                best = b;
+            } else {
+                break;
+            }
+        }
+        if train && best.inner_clean && best.id_status == IdStatus::Ok && nbytes == 90 {
+            // re-run at the final timing to fill scratch buffers for training
+            let b = self.decode_block(x, best.pos, r, nbytes, kind, syb, true);
+            if b.inner_clean {
+                return b;
+            }
+        }
+        best
+    }
+
+    /// LS fit of timing error tau(k) = alpha + beta*k (bits) from the last decoded block.
+    fn timing_estimate(&self) -> (f64, f64) {
+        let n = self.y.len();
+        let f = &self.design.target;
+        let lc = self.design.target_l() as isize;
+        let l = lc;
+        let kmin = -LEAD;
+        let a = |k: isize| -> f32 {
+            let j = k - kmin - l;
+            if j < 0 || j as usize >= n {
+                0.0
+            } else {
+                2.0 * self.bits[j as usize] as f32 - 1.0
+            }
+        };
+        let z = |k: isize| -> f32 {
+            let mut acc = 0.0;
+            for (i, fi) in f.iter().enumerate() {
+                let kk = k + lc - i as isize;
+                acc += fi * (a(kk) - a(kk - 1)) * 0.5;
+            }
+            acc
+        };
+        let (mut s11, mut s12, mut s22, mut b1, mut b2) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        let lo = kmin + 2 * l + 3;
+        let hi = kmin + n as isize - 2 * l - 3;
+        for k in lo..hi {
+            let yk = self.y[(k - kmin) as usize] as f64;
+            let zk = z(k) as f64;
+            let dz = 0.5 * (z(k + 1) - z(k - 1)) as f64;
+            let e = yk - zk;
+            let kf = k as f64;
+            s11 += dz * dz;
+            s12 += dz * dz * kf;
+            s22 += dz * dz * kf * kf;
+            b1 += e * dz;
+            b2 += e * dz * kf;
+        }
+        let det = s11 * s22 - s12 * s12;
+        if det.abs() < 1e-9 {
+            return (0.0, 0.0);
+        }
+        let alpha = (b1 * s22 - b2 * s12) / det;
+        let beta = (s11 * b2 - s12 * b1) / det;
+        (alpha.clamp(-0.5, 0.5), beta.clamp(-0.002, 0.002))
+    }
+
     /// Decode a block whose sync bit-0 instant is at sample `pos`, `r` samples/bit.
     #[allow(clippy::too_many_arguments)]
     fn decode_block(&mut self, x: &[f32], pos: f64, r: f64, nbytes: usize, kind: SectorKind, syb_hint: u8, train: bool) -> RawSyncBlock {
@@ -348,6 +503,30 @@ impl ReadChannel {
             self.vit.detect(&self.y, &mut self.bits, None);
         }
         let l = self.design.target_l() as isize;
+        {
+            // block residual energy vs decisions (timing/quality metric)
+            let f = &self.design.target;
+            let tl = f.len();
+            let mut se = 0.0f32;
+            let mut cnt = 0usize;
+            for j in (tl + 1)..n {
+                // y index i ↔ causal output at time j = i + l  =>  i = j - l
+                let i = j as isize - l;
+                if i < 0 || i as usize >= n {
+                    continue;
+                }
+                let mut z = 0.0;
+                for (q, fq) in f.iter().enumerate() {
+                    let jj = j - q;
+                    let t = (self.bits[jj] as f32 - self.bits[jj - 1] as f32) as f32;
+                    z += fq * t;
+                }
+                let e = self.y[i as usize] - z;
+                se += e * e;
+                cnt += 1;
+            }
+            self.last_mse = se / cnt.max(1) as f32;
+        }
         // bits[j] = a_{kmin + l + j}
         let j0 = (-2 - kmin - l) as usize;
         let mut blk = RawSyncBlock {
