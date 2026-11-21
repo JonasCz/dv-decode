@@ -15,10 +15,11 @@ struct Args {
     skip_s: f64,
     verbose: bool,
     threads: usize,
+    output: Option<PathBuf>,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: dvrf analyze <input> [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [-j THREADS] [-v]");
+    eprintln!("usage: dvrf analyze|decode <input> [-o out.dv] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [-j THREADS] [-v]");
     std::process::exit(2)
 }
 
@@ -32,6 +33,7 @@ fn parse() -> (String, Args) {
     let mut max_tracks = usize::MAX;
     let mut skip_s = 0.0;
     let mut verbose = false;
+    let mut output = None;
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -41,6 +43,7 @@ fn parse() -> (String, Args) {
             "--tracks" => max_tracks = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--skip" => skip_s = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "-v" => verbose = true,
+            "-o" => output = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-j" | "--threads" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ if input.is_none() => input = Some(PathBuf::from(a)),
             _ => usage(),
@@ -48,13 +51,17 @@ fn parse() -> (String, Args) {
     }
     let input = input.unwrap_or_else(|| usage());
     let fmt = fmt.or_else(|| SampleFormat::from_path(&input)).unwrap_or(SampleFormat::S16);
-    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads })
+    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads, output })
 }
 
 fn main() {
     let (cmd, args) = parse();
     match cmd.as_str() {
-        "analyze" => analyze(&args),
+        "analyze" => analyze(&args, None),
+        "decode" => {
+            let out = args.output.clone().unwrap_or_else(|| args.input.with_extension("dv"));
+            analyze(&args, Some(out))
+        }
         _ => usage(),
     }
 }
@@ -138,7 +145,7 @@ fn account(t: &mut Totals, o: &TrackOutput, a: &Args) {
     }
 }
 
-fn analyze(a: &Args) {
+fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     let fmt = DvSd { system: a.system };
     let mut cfg = DecoderConfig::new(a.fs, fmt);
     cfg.threads = a.threads;
@@ -148,6 +155,30 @@ fn analyze(a: &Args) {
     let mut chunk = vec![0f32; 1 << 20];
     let mut outs = Vec::new();
     let mut t = Totals::default();
+    let mut grouper = dvrf_core::frame::FrameGrouper::new(a.system);
+    let mut writer = dv_out.as_ref().map(|p| dvrf_io::dv::DvWriter::create(p).expect("create output"));
+    let mut frame_buf = vec![0u8; dvrf_core::dif::frame_bytes(a.system)];
+    let mut frame_bad = [0usize; 4]; // frames, frames with any bad block, bad video blocks, missing tracks
+    let mut write_frame = |f: Vec<Option<dvrf_core::track::DecodedTrack>>, frame_bad: &mut [usize; 4], first: bool| {
+        if let Some(w) = writer.as_mut() {
+            let present = f.iter().filter(|s| s.is_some()).count();
+            if first && present < f.len() / 2 {
+                return; // partial frame at stream start
+            }
+            let refs: Vec<Option<&dvrf_core::track::DecodedTrack>> = f.iter().map(|s| s.as_ref()).collect();
+            let rep = dvrf_core::dif::build_frame(&refs, a.system, &mut frame_buf);
+            frame_bad[0] += 1;
+            if rep.total_bad() > 0 {
+                frame_bad[1] += 1;
+            }
+            frame_bad[2] += rep.bad_video;
+            if std::env::var("DVRF_FRAMEREP").is_ok() && rep.total_bad() > 0 {
+                println!("frame {}: {:?}", frame_bad[0] - 1, rep);
+            }
+            frame_bad[3] += rep.missing_tracks;
+            w.write_frame(&frame_buf).expect("write");
+        }
+    };
     let t0 = Instant::now();
     let mut samples = 0u64;
     let mut t_read = 0u128;
@@ -164,6 +195,12 @@ fn analyze(a: &Args) {
         for o in outs.drain(..) {
             let te = Instant::now();
             account(&mut t, &o, a);
+            let mut fr = Vec::new();
+            grouper.push(o.track, &mut fr);
+            for f in fr {
+                let first = frame_bad[0] == 0;
+                write_frame(f, &mut frame_bad, first);
+            }
             t.tm[3] += te.elapsed().as_micros() as u64;
             if t.tracks >= a.max_tracks {
                 break 'outer;
@@ -172,6 +209,14 @@ fn analyze(a: &Args) {
         if n == 0 {
             break;
         }
+    }
+    if let Some(f) = grouper.finish() {
+        write_frame(f, &mut frame_bad, false);
+    }
+    drop(write_frame);
+    if let Some(w) = writer.take() {
+        w.finish().expect("flush");
+        println!("wrote {} frames to {} ({} with errors, {} bad video blocks, {} missing tracks)", frame_bad[0], dv_out.as_ref().unwrap().display(), frame_bad[1], frame_bad[2], frame_bad[3]);
     }
     let el = t0.elapsed().as_secs_f64();
     let sig = samples as f64 / a.fs;
