@@ -26,6 +26,7 @@ pub struct TrackSegmenter {
     min_track: u64,
     max_track: u64,
     margin: u64,
+    emitted: usize,
 }
 
 impl TrackSegmenter {
@@ -46,6 +47,7 @@ impl TrackSegmenter {
             min_track: (0.80 * track_bits as f64 * sps) as u64,
             max_track: (1.25 * track_bits as f64 * sps) as u64,
             margin: (200.0 * sps) as u64,
+            emitted: 0,
         }
     }
 
@@ -92,6 +94,15 @@ impl TrackSegmenter {
                         start: self.track_start.saturating_sub(self.margin),
                         end: self.gap_start + self.margin,
                     });
+                    self.emitted += 1;
+                    self.in_track = false;
+                } else if self.low_run >= 8 && self.emitted == 0 {
+                    // first gap after start-up: we began mid-track; emit the partial head
+                    // pass (its sectors are still decodable) and align to the gap.
+                    if len > self.min_track / 8 {
+                        out.push(TrackSpan { start: self.track_start.saturating_sub(self.margin), end: self.gap_start + self.margin });
+                    }
+                    self.emitted += 1;
                     self.in_track = false;
                 }
             } else {
@@ -100,6 +111,7 @@ impl TrackSegmenter {
             if self.in_track && pos - self.track_start > self.max_track {
                 // no gap found (overlapping heads / dual channel): cut at nominal length
                 out.push(TrackSpan { start: self.track_start.saturating_sub(self.margin), end: pos });
+                self.emitted += 1;
                 self.track_start = pos;
             }
         } else if high {

@@ -6,4 +6,5 @@ pub mod dif;
 pub mod ecc;
 pub mod format;
 pub mod phy;
+pub mod pipeline;
 pub mod track;

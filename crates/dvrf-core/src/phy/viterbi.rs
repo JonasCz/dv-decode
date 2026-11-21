@@ -9,7 +9,6 @@
 //! path-metric difference among competing paths that disagree on it.
 
 pub const MAX_MEMORY: usize = 7;
-const MAX_STATES: usize = 1 << MAX_MEMORY;
 
 /// Convert a transition-domain target `f` (taps on t_{k+L}..t_{k-L'} where
 /// t_k = (a_k − a_{k−1})/2) into NRZ-domain taps `c = f * (1 − D) / 2`.
@@ -78,6 +77,68 @@ impl Viterbi {
     /// Detect `y`, writing hard decisions to `bits` (0/1, `bits[k]` = a_k) and, if enabled,
     /// reliabilities (≥ 0, larger = more reliable) to `rel`. Initial state unknown.
     pub fn detect(&mut self, y: &[f32], bits: &mut [u8], rel: Option<&mut [f32]>) {
+        if rel.is_none() {
+            match self.ns {
+                8 => return self.detect_hard::<8, 16>(y, bits),
+                16 => return self.detect_hard::<16, 32>(y, bits),
+                32 => return self.detect_hard::<32, 64>(y, bits),
+                64 => return self.detect_hard::<64, 128>(y, bits),
+                _ => {}
+            }
+        }
+        self.detect_generic(y, bits, rel)
+    }
+
+    /// Hard-decision fast path, monomorphized on the state count.
+    /// For new state `j` the two predecessors are `j>>1` and `(j>>1) + NS/2`, and the
+    /// branch outputs are `out[j]` and `out[NS + j]` — contiguous, so the ACS vectorizes.
+    fn detect_hard<const NS: usize, const NS2: usize>(&mut self, y: &[f32], bits: &mut [u8]) {
+        let n = y.len();
+        let h = NS / 2;
+        let mut out = [0f32; NS2];
+        out.copy_from_slice(&self.out[..NS2]);
+        let mut pm = [0f32; NS];
+        self.surv.clear();
+        self.surv.resize(n, 0);
+        let mut m0 = [0f32; NS];
+        let mut m1 = [0f32; NS];
+        for k in 0..n {
+            let yk = y[k];
+            for j in 0..NS {
+                let e0 = yk - out[j];
+                let e1 = yk - out[NS + j];
+                m0[j] = pm[j >> 1] + e0 * e0;
+                m1[j] = pm[(j >> 1) + h] + e1 * e1;
+            }
+            let mut word: u128 = 0;
+            for j in 0..NS {
+                let d = m1[j] < m0[j];
+                pm[j] = if d { m1[j] } else { m0[j] };
+                word |= (d as u128) << j;
+            }
+            self.surv[k] = word;
+            if k & 31 == 31 {
+                let mn = pm.iter().copied().fold(f32::INFINITY, f32::min);
+                for v in pm.iter_mut() {
+                    *v -= mn;
+                }
+            }
+        }
+        let mut s = 0;
+        for j in 1..NS {
+            if pm[j] < pm[s] {
+                s = j;
+            }
+        }
+        let top = self.m - 1;
+        for k in (0..n).rev() {
+            bits[k] = (s & 1) as u8;
+            let d = ((self.surv[k] >> s) & 1) as usize;
+            s = (s >> 1) | (d << top);
+        }
+    }
+
+    fn detect_generic(&mut self, y: &[f32], bits: &mut [u8], rel: Option<&mut [f32]>) {
         let n = y.len();
         assert!(bits.len() >= n);
         let ns = self.ns;

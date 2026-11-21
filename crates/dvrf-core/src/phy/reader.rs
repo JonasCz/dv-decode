@@ -90,6 +90,8 @@ pub struct TrackReport {
     pub eq_mse: f32,
     /// Fitted samples per bit in the video sector.
     pub video_sps: f64,
+    /// Time spent (µs) in: sync scan, ID decode of hits, block decode.
+    pub timing_us: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -121,6 +123,10 @@ pub struct ReadChannel {
     relb: Vec<f32>,
     mse_acc: (f64, usize),
     last_mse: f32,
+    soft_now: bool,
+    sector_off: [Option<f64>; 3],
+    /// Profiling accumulators (ns): interp, eq, viterbi, post (deframe+checks), calls.
+    pub prof: [u64; 5],
 }
 
 fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
@@ -189,6 +195,9 @@ impl ReadChannel {
             relb: Vec::new(),
             mse_acc: (0.0, 0),
             last_mse: 0.0,
+            soft_now: true,
+            sector_off: [None; 3],
+            prof: [0; 5],
         }
     }
 
@@ -210,39 +219,84 @@ impl ReadChannel {
         self.mse_acc = (0.0, 0);
         let sps = self.rate;
         let len = x.len() as f64;
-        // 1. scan
-        let mut hits_f = Vec::new();
-        let mut hits_d = Vec::new();
+        let t_start = std::time::Instant::now();
+        // 1. Video sector first: it has ~150 syncs, so a median-robust fit is reliable.
+        //    Afterwards audio/subcode are located relative to it via the nominal layout.
         let min_dist = 40.0 * sps;
-        self.det_f.scan(x, 0.0, len * 0.985, self.cfg.sync_thr, min_dist, &mut hits_f);
-        self.det_d.scan(x, len * 0.88, len, self.cfg.sync_thr, min_dist, &mut hits_d);
-        rep.sync_hits = hits_f.len() + hits_d.len();
-
         let training = !self.trained || self.tracks_seen % 8 == 0;
-
-        // 2. decode hits, gather anchors per sector
         let mut anchors: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (hits, is_d) in [(&hits_f, false), (&hits_d, true)] {
+        let mut hits: Vec<SyncHit> = Vec::new();
+        let mut vfit = None;
+        for attempt in 0..2 {
+            let (vlo, vhi) = match (attempt, self.sector_off[1]) {
+                (0, Some(o)) => ((o - 2500.0 * sps).max(0.0), (o + 2500.0 * sps).min(len)),
+                _ => (0.0, len * 0.985),
+            };
+            hits.clear();
+            anchors[1].clear();
+            self.det_f.scan(x, vlo, vhi, self.cfg.sync_thr, min_dist, &mut hits);
+            rep.sync_hits += hits.len();
+            hits.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
+            let mut tries = 0;
             for h in hits.iter() {
-                let nb = if is_d { 12 } else { 90 };
-                let kind0 = if is_d { SectorKind::Subcode } else { SectorKind::Video };
-                let blk = self.decode_block(x, h.pos, sps, nb, kind0, 0, false);
-                if blk.id_status != IdStatus::Ok {
-                    continue;
+                if anchors[1].len() >= 8 || tries >= 300 {
+                    break;
                 }
-                let (kind, syb) = if is_d {
-                    (SectorKind::Subcode, blk.id[1] & 0x0f)
-                } else if blk.id[1] <= 16 {
-                    (SectorKind::Audio, blk.id[1])
-                } else {
-                    (SectorKind::Video, blk.id[1])
-                };
-                if let Some(bp) = bitpos(kind, syb) {
-                    anchors[sector_index(kind)].push((bp, h.pos));
+                tries += 1;
+                if let Some((kind, syb)) = self.probe_id(x, h.pos, sps, false) {
+                    if kind == SectorKind::Video {
+                        anchors[1].push((bitpos(kind, syb).unwrap(), h.pos));
+                    }
+                }
+            }
+            vfit = fit_line_consensus(&anchors[1], sps);
+            if vfit.is_some() {
+                break;
+            }
+            // window failed (e.g. partial first span or a timing jump): forget learned
+            // positions and retry with a full scan
+            if attempt == 0 && self.sector_off[1].is_none() {
+                break;
+            }
+            self.sector_off = [None; 3];
+        }
+        let t_scan = t_start.elapsed();
+        if let Some((p0v, rv)) = vfit {
+            let vnom = self.fmt.sector(SectorKind::Video).unwrap().nominal_offset_bits as f64;
+            for (si, kind, det_d) in [(0usize, SectorKind::Audio, false), (2usize, SectorKind::Subcode, true)] {
+                let nom = self.fmt.sector(kind).unwrap().nominal_offset_bits as f64;
+                let pred = p0v + (nom - vnom) * rv;
+                let span_bits = if kind == SectorKind::Audio { 11_200.0 } else { 1_200.0 };
+                let mut hs = Vec::new();
+                let det = if det_d { &self.det_d } else { &self.det_f };
+                det.scan(x, pred - 400.0 * rv, pred + (span_bits + 400.0) * rv, self.cfg.sync_thr, min_dist, &mut hs);
+                rep.sync_hits += hs.len();
+                hs.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
+                for h in hs.iter().take(24) {
+                    if anchors[si].len() >= 4 {
+                        break;
+                    }
+                    if let Some((k2, syb)) = self.probe_id(x, h.pos, rv, det_d) {
+                        if k2 == kind {
+                            let bp = bitpos(kind, syb).unwrap();
+                            // must agree with the video-derived prediction within ±300 bits
+                            if ((h.pos - pred) - bp as f64 * rv).abs() < 300.0 * rv {
+                                anchors[si].push((bp, h.pos));
+                            }
+                        }
+                    }
+                }
+                if anchors[si].is_empty() {
+                    // nothing confirmed: fall back to the layout prediction
+                    anchors[si].push((0, pred));
                 }
             }
         }
 
+        if std::env::var("DVRF_ANCH").is_ok() {
+            eprintln!("off {:?} hits {:?} anchors {} {} {}", self.sector_off, rep.sync_hits, anchors[0].len(), anchors[1].len(), anchors[2].len());
+        }
+        let t_ids = t_start.elapsed();
         // 3./4. per sector fit and decode every expected block
         for kind in [SectorKind::Audio, SectorKind::Video, SectorKind::Subcode] {
             let si = sector_index(kind);
@@ -252,6 +306,13 @@ impl ReadChannel {
             if kind == SectorKind::Video {
                 rep.video_sps = r;
             }
+            // remember where this sector's first sync sits within a span (for windowed scans);
+            // the video scan window is placed near its start, where the anchors come from.
+            let off = p0 + if kind == SectorKind::Video { 3000.0 * r } else { 0.0 };
+            self.sector_off[si] = Some(match self.sector_off[si] {
+                Some(o) if (o - off).abs() < 3000.0 * r => o + 0.3 * (off - o),
+                _ => off,
+            });
             let st = match kind {
                 SectorKind::Audio => &mut rep.audio,
                 SectorKind::Video => &mut rep.video,
@@ -365,6 +426,8 @@ impl ReadChannel {
             }
             *st = stats;
         }
+        let t_dec = t_start.elapsed();
+        rep.timing_us = [t_scan.as_micros() as u32, (t_ids - t_scan).as_micros() as u32, (t_dec - t_ids).as_micros() as u32];
         if self.mse_acc.1 > 0 {
             rep.eq_mse = (self.mse_acc.0 / self.mse_acc.1 as f64) as f32;
         }
@@ -373,7 +436,7 @@ impl ReadChannel {
         }
         // 5. retrain
         self.tracks_seen += 1;
-        if training && self.trainer.count > 30_000 {
+        if training && self.trainer.count > if self.trained { 30_000 } else { 12_000 } {
             if let Some(d) = self.trainer.solve() {
                 self.set_design(d);
                 self.trained = true;
@@ -393,38 +456,77 @@ impl ReadChannel {
         self.design = d;
     }
 
+    /// ID-only (two codeword) hard decode of a candidate sync; returns sector and syb if
+    /// the ID parity checks.
+    fn probe_id(&mut self, x: &[f32], pos: f64, r: f64, subcode: bool) -> Option<(SectorKind, u8)> {
+        let kind0 = if subcode { SectorKind::Subcode } else { SectorKind::Video };
+        let soft = std::mem::replace(&mut self.soft_now, false);
+        let blk = self.decode_block(x, pos, r, 6, kind0, 0, false);
+        self.soft_now = soft;
+        if blk.id_status != IdStatus::Ok {
+            return None;
+        }
+        let (kind, syb) = if subcode {
+            (SectorKind::Subcode, blk.id[1] & 0x0f)
+        } else if blk.id[1] <= 16 {
+            (SectorKind::Audio, blk.id[1])
+        } else {
+            (SectorKind::Video, blk.id[1])
+        };
+        bitpos(kind, syb).map(|_| (kind, syb))
+    }
+
     /// Decode with decision-directed timing refinement: estimate phase offset and drift
     /// from the equalizer residual, re-sample and re-detect while it improves.
     #[allow(clippy::too_many_arguments)]
     fn decode_refined(&mut self, x: &[f32], pos: f64, r: f64, nbytes: usize, kind: SectorKind, syb: u8, train: bool) -> RawSyncBlock {
+        let soft_saved = self.soft_now;
+        self.soft_now = false;
         let (mut pos, mut r) = (pos, r);
-        let mut best = self.decode_block(x, pos, r, nbytes, kind, syb, false);
-        let mut best_mse = self.last_mse;
-        for _ in 0..3 {
-            if best.inner_clean || !self.trained {
-                break;
+        let mut best = self.decode_block(x, pos, r, nbytes, kind, syb, train);
+        let (mut bpos, mut br) = (pos, r);
+        let hard_ok = |b: &RawSyncBlock| -> bool {
+            if b.inner_clean {
+                return true;
             }
-            let (alpha, beta) = self.timing_estimate();
-            let nbits = (nbytes / 3 * 25) as f64;
-            if alpha.abs() < 0.02 && (beta * nbits).abs() < 0.02 {
-                break;
-            }
-            pos -= alpha * r;
-            r *= 1.0 - beta;
-            let b = self.decode_block(x, pos, r, nbytes, kind, syb, false);
-            if b.inner_clean || self.last_mse < best_mse {
-                best_mse = self.last_mse;
-                best = b;
+            if b.nbytes == 90 {
+                let mut cw = [0u8; 85];
+                cw.copy_from_slice(&b.bytes[5..90]);
+                matches!(ecc::RsCode::dv_inner().decode(&mut cw, &[]), Ok(i) if i.corrected() <= 3)
             } else {
-                break;
+                false
+            }
+        };
+        let mut ok = hard_ok(&best);
+        if !ok && self.trained {
+            let mut best_mse = self.last_mse;
+            for _ in 0..3 {
+                let (alpha, beta) = self.timing_estimate();
+                let nbits = (nbytes / 3 * 25) as f64;
+                if alpha.abs() < 0.02 && (beta * nbits).abs() < 0.02 {
+                    break;
+                }
+                pos -= alpha * r;
+                r *= 1.0 - beta;
+                let b = self.decode_block(x, pos, r, nbytes, kind, syb, train);
+                if b.inner_clean || self.last_mse < best_mse {
+                    best_mse = self.last_mse;
+                    best = b;
+                    bpos = pos;
+                    br = r;
+                    if hard_ok(&best) {
+                        ok = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
         }
-        if train && best.inner_clean && best.id_status == IdStatus::Ok && nbytes == 90 {
-            // re-run at the final timing to fill scratch buffers for training
-            let b = self.decode_block(x, best.pos, r, nbytes, kind, syb, true);
-            if b.inner_clean {
-                return b;
-            }
+        self.soft_now = soft_saved;
+        if !ok && self.cfg.soft && self.soft_now && (nbytes == 90 || nbytes == 12) {
+            // soft output only where the ECC will need erasure information
+            best = self.decode_block(x, bpos, br, nbytes, kind, syb, false);
         }
         best
     }
@@ -484,6 +586,7 @@ impl ReadChannel {
         let n = (nbits + 2 * LEAD) as usize;
         let h = self.design.half();
         let m = 2 * n + 2 * h;
+        let tp0 = std::time::Instant::now();
         self.x2.resize(m, 0.0);
         let start = pos + (kmin as f64 - h as f64 / 2.0) * r;
         self.ip.resample(x, start, r / 2.0, &mut self.x2);
@@ -493,15 +596,22 @@ impl ReadChannel {
         for v in self.x2.iter_mut() {
             *v *= g;
         }
+        let tp1 = std::time::Instant::now();
         self.y.resize(n, 0.0);
         self.design.apply(&self.x2, h, n, &mut self.y);
+        let tp2 = std::time::Instant::now();
         self.bits.resize(n, 0);
         self.relb.resize(n, 0.0);
-        if self.cfg.soft {
+        if self.cfg.soft && self.soft_now {
             self.vit.detect(&self.y, &mut self.bits, Some(&mut self.relb));
         } else {
             self.vit.detect(&self.y, &mut self.bits, None);
         }
+        let tp3 = std::time::Instant::now();
+        self.prof[0] += (tp1 - tp0).as_nanos() as u64;
+        self.prof[1] += (tp2 - tp1).as_nanos() as u64;
+        self.prof[2] += (tp3 - tp2).as_nanos() as u64;
+        self.prof[4] += 1;
         let l = self.design.target_l() as isize;
         {
             // block residual energy vs decisions (timing/quality metric)
@@ -541,7 +651,7 @@ impl ReadChannel {
             pos,
             sync_score: 0.0,
         };
-        let rel_opt = if self.cfg.soft { Some(&self.relb[j0..]) } else { None };
+        let rel_opt = if self.cfg.soft && self.soft_now { Some(&self.relb[j0..]) } else { None };
         deframe(&self.bits[j0..], rel_opt, nbytes, &mut blk.bytes, Some(&mut blk.rel));
         let (id0, id1, idp) = (blk.bytes[2], blk.bytes[3], blk.bytes[4]);
         match ecc::id_check(id0, id1, idp) {
@@ -575,6 +685,7 @@ impl ReadChannel {
             }
             _ => blk.id_status == IdStatus::Ok,
         };
+        self.prof[3] += tp3.elapsed().as_nanos() as u64;
         if train && blk.inner_clean && blk.id_status == IdStatus::Ok && nbytes == 90 {
             self.train_on(n, kmin, l);
         }
@@ -619,7 +730,7 @@ impl ReadChannel {
             cnt += 1;
             let (xs_v, t_v) = (xs.to_vec(), tv[..tl as usize].to_vec());
             self.trainer.add(&xs_v, &t_v);
-            k += 3;
+            k += if self.trained { 3 } else { 1 };
         }
         self.mse_acc.0 += se;
         self.mse_acc.1 += cnt;
@@ -647,6 +758,21 @@ fn epr_target(len: usize) -> Vec<f32> {
     }
     let mx = c[len / 2];
     c.iter().map(|v| (v / mx) as f32).collect()
+}
+
+/// Like [`fit_line`] but requires at least 3 mutually consistent anchors.
+fn fit_line_consensus(pts: &[(u32, f64)], nominal: f64) -> Option<(f64, f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut offs: Vec<f64> = pts.iter().map(|&(b, p)| p - b as f64 * nominal).collect();
+    offs.sort_by(|a, b| a.total_cmp(b));
+    let med = offs[offs.len() / 2];
+    let agree = offs.iter().filter(|o| (*o - med).abs() < 120.0 * nominal).count();
+    if agree < 3 {
+        return None;
+    }
+    fit_line(pts, nominal)
 }
 
 /// Robust LS fit of sample = p0 + bit·r. Falls back to nominal rate with one point.

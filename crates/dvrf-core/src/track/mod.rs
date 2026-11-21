@@ -180,7 +180,13 @@ impl Sector {
             }
         }
         let inner = RsCode::dv_inner();
+        // With more bad rows than parity symbols, a clean-looking column proves nothing
+        // about rows that were never read; only rows with real data can be validated.
+        let can_fill_missing = bad.len() <= r;
         for &i in &bad {
+            if self.status[i] == RowStatus::Missing && !can_fill_missing {
+                continue;
+            }
             if inner.syndromes(&self.data[i], &mut synd) {
                 self.status[i] = RowStatus::OuterCorrected;
                 changed = true;
