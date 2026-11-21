@@ -115,3 +115,24 @@ Bit timing is stable: sync spacing 750 ± 0.4 bits.
 5. Multi-pass: TrackStore keyed by absolute track number (subcode ABST) keeps the best version of
    every sync block across re-reads; a pass is "done" when all tracks validate. The store can
    report which tracks / time ranges are still bad so a deck controller can rewind and retry.
+
+## Status (2026-11-21)
+
+Working end-to-end: `dvrf decode capture.s16 --fs 80e6 -o out.dv` produces a valid DV stream
+(ffmpeg: 0 decode errors; timecode/rec-date subcode, VAUX/AAUX intact).
+
+Sample capture rfA_ntsc-test-1 (11.85 s, 3550 head passes):
+* 3549/3550 tracks with complete video after ECC (the missing one is the partial head pass at
+  capture start); audio 49686/49700 rows. ~64 % of video sync blocks error-free before ECC.
+* 4.1× realtime with 16 threads (0.3× single-threaded).
+* Noise-injection stress (`--snr DB`): 100 % recovery at 16 dB added-noise SNR, 98.7 % of
+  tracks complete at 14 dB, cliff at ~12–13 dB. Soft decoding (Chase inner + reliability
+  outer erasures) cuts failed rows ~40 % at 14 dB (`--no-chase`, `--no-soft-outer` to compare).
+
+Next steps:
+* Train the equalizer from ECC-corrected blocks (not only clean ones) — key for bad tapes.
+* Multi-pass: parse ABST from subcode IDs, key `TrackStore` by it, report incomplete ranges.
+* ITI sector decode (APT/TIA for the DIF header), pilot-based track parity.
+* Noise-predictive Viterbi / longer GPR targets; SOVA speed-up; interpolator cost.
+* Determinism of threaded mode (workers adapt independently).
+* PAL (625-50) sector table verification, DVCAM/LP (crosstalk), HDV payload.
