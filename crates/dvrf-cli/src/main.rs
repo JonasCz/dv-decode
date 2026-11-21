@@ -123,9 +123,10 @@ fn account(t: &mut Totals, o: &TrackOutput, a: &Args) {
     if a.verbose || t.tracks <= 12 || t.tracks % 200 == 0 || fails > 0 {
         let r = &o.report;
         println!(
-            "track {:5} @{:.4}s trp {:?} seq {:?} | V good {:3}/149 fail {:3} (raw clean {:3}/{:3}, syncs {:3}) | A good {:2}/14 | S {:2}/{:2} | sps {:.5}",
+            "track {:5} @{:.4}s abst {:?} trp {:?} seq {:?} | V good {:3}/149 fail {:3} (raw clean {:3}/{:3}, syncs {:3}) | A good {:2}/14 | S {:2}/{:2} | sps {:.5}",
             o.index,
             o.span.start as f64 / a.fs + a.skip_s,
+            o.track.abs_track,
             o.track.track_pair,
             o.track.seq,
             o.track.video.good_rows(),
@@ -166,7 +167,7 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     let mut chunk = vec![0f32; 1 << 20];
     let mut outs = Vec::new();
     let mut t = Totals::default();
-    let mut grouper = dvrf_core::frame::FrameGrouper::new(a.system);
+    let mut asm = dvrf_core::assemble::TapeAssembler::new(a.system, dvrf_core::track::DecodeOptions::default());
     let mut writer = dv_out.as_ref().map(|p| dvrf_io::dv::DvWriter::create(p).expect("create output"));
     let mut frame_buf = vec![0u8; dvrf_core::dif::frame_bytes(a.system)];
     let mut frame_bad = [0usize; 4]; // frames, frames with any bad block, bad video blocks, missing tracks
@@ -218,10 +219,10 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
             let te = Instant::now();
             account(&mut t, &o, a);
             let mut fr = Vec::new();
-            grouper.push(o.track, &mut fr);
+            asm.push_pass(o.blocks, &o.track, &mut fr);
             for f in fr {
                 let first = frame_bad[0] == 0;
-                write_frame(f, &mut frame_bad, first);
+                write_frame(f.tracks, &mut frame_bad, first);
             }
             t.tm[3] += te.elapsed().as_micros() as u64;
             if t.tracks >= a.max_tracks {
@@ -232,13 +233,15 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
             break;
         }
     }
-    if let Some(f) = grouper.finish() {
-        write_frame(f, &mut frame_bad, false);
+    let mut fr = Vec::new();
+    asm.finish(&mut fr);
+    for f in fr {
+        write_frame(f.tracks, &mut frame_bad, false);
     }
     drop(write_frame);
     if let Some(w) = writer.take() {
         w.finish().expect("flush");
-        println!("wrote {} frames to {} ({} with errors, {} bad video blocks, {} missing tracks)", frame_bad[0], dv_out.as_ref().unwrap().display(), frame_bad[1], frame_bad[2], frame_bad[3]);
+        println!("wrote {} frames to {} ({} with errors, {} bad video blocks, {} missing tracks, {} passes placed by prediction)", frame_bad[0], dv_out.as_ref().unwrap().display(), frame_bad[1], frame_bad[2], frame_bad[3], asm.predicted_passes);
     }
     let el = t0.elapsed().as_secs_f64();
     let sig = samples as f64 / a.fs;

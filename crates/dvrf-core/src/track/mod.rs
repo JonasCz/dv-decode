@@ -268,6 +268,56 @@ pub struct DecodedTrack {
     pub seq: Option<u8>,
     /// Absolute track number from subcode IDs.
     pub abs_track: Option<u32>,
+    /// Blank flag (true = continuous with the previous track).
+    pub blank_flag: Option<bool>,
+    /// Raw ABST/BF byte of each subcode sync block (ID0 low nibble, ID1 high nibble).
+    pub abst_parts: [Option<u8>; 12],
+}
+
+/// Subcode RS(14,10) over GF(16): errors-only with ≤ 1 correction, else erase the 2 or 3
+/// least reliable nibbles (no unknown errors allowed) — keeps ≥ 1 symbol of detection.
+fn subcode_soft_decode(d: &mut [u8; 7], rel: &[f32]) -> bool {
+    let orig = *d;
+    if matches!(ecc::rs::subcode_decode(d, &[]), Ok(i) if i.corrected() <= 1) {
+        return true;
+    }
+    *d = orig;
+    // nibble reliabilities: both nibbles of a byte share the byte's reliability
+    let mut idx: [usize; 14] = std::array::from_fn(|i| i);
+    idx.sort_by(|&a, &b| rel[a / 2].total_cmp(&rel[b / 2]));
+    for f in [2usize, 3] {
+        if let Ok(i) = ecc::rs::subcode_decode(d, &idx[..f]) {
+            if i.errors == 0 {
+                return true;
+            }
+        }
+        *d = orig;
+    }
+    false
+}
+
+/// Absolute track number + blank flag from the per-sync-block ID bytes
+/// (IEC 61834-2 figs. 42/43: groups of 3 sync blocks carry ABST[6:0]|BF, ABST[14:7],
+/// ABST[22:15]; four groups per track). Majority vote over complete groups.
+pub fn abst_from_parts(parts: &[Option<u8>; 12]) -> Option<(u32, bool)> {
+    let mut cand: [(u32, bool, u8); 4] = [(0, false, 0); 4];
+    let mut n = 0;
+    for g in 0..4 {
+        if let (Some(a), Some(b), Some(c)) = (parts[3 * g], parts[3 * g + 1], parts[3 * g + 2]) {
+            let v = ((a as u32) >> 1) | ((b as u32) << 7) | ((c as u32) << 15);
+            cand[n] = (v, a & 1 == 1, 0);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    for i in 0..n {
+        cand[i].2 = (0..n).filter(|&j| cand[j].0 == cand[i].0).count() as u8;
+    }
+    let best = cand[..n].iter().max_by_key(|c| c.2).unwrap();
+    // with ≥ 2 groups require agreement
+    (n == 1 || best.2 >= 2).then_some((best.0, best.1))
 }
 
 impl DecodedTrack {
@@ -279,6 +329,8 @@ impl DecodedTrack {
             track_pair: None,
             seq: None,
             abs_track: None,
+            blank_flag: None,
+            abst_parts: [None; 12],
         }
     }
 
@@ -309,10 +361,14 @@ impl DecodedTrack {
                 }
                 SectorKind::Subcode => {
                     let i = b.syb as usize;
+                    if i < 12 && b.id_status == IdStatus::Ok {
+                        self.abst_parts[i] = Some(((b.id[0] & 0x0f) << 4) | (b.id[1] >> 4));
+                    }
                     if i < 12 && b.id_status != IdStatus::Inferred {
                         let mut d = [0u8; 7];
                         d.copy_from_slice(&b.bytes[5..12]);
-                        let ok = b.inner_clean || ecc::rs::subcode_decode(&mut d, &[]).is_ok();
+                        // GF(16) RS(14,10) mis-corrects often beyond 1 symbol: accept ≤ 1 fix
+                        let ok = b.inner_clean || subcode_soft_decode(&mut d, &b.rel[5..12]);
                         if ok && self.subcode[i].is_none() {
                             let mut v = [0u8; 7];
                             v[0] = b.id[0];
@@ -334,6 +390,10 @@ impl DecodedTrack {
         }
         if let Some(v) = vote(&seq) {
             self.seq = Some(v);
+        }
+        if let Some((a, bf)) = abst_from_parts(&self.abst_parts) {
+            self.abs_track = Some(a);
+            self.blank_flag = Some(bf);
         }
     }
 

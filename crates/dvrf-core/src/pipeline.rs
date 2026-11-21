@@ -117,7 +117,7 @@ fn finish_track(ecc: &DecodeOptions, index: u64, span: TrackSpan, report: TrackR
 impl Decoder {
     pub fn new(cfg: DecoderConfig) -> Self {
         let sps = cfg.read.sps;
-        let seg = TrackSegmenter::new(sps, cfg.format.track_bits());
+        let seg = TrackSegmenter::new(sps, cfg.format.track_period_s() * cfg.sample_rate);
         let rc = ReadChannel::new(cfg.read.clone(), Arc::new(cfg.format));
         let keep = (2.5 * cfg.format.track_bits() as f64 * sps) as usize;
         let preroll = (40e-6 * cfg.sample_rate) as usize;
@@ -167,7 +167,7 @@ impl Decoder {
     /// Flush at end of input (waits for all workers).
     pub fn finish(&mut self, out: &mut Vec<TrackOutput>) {
         self.seg.finish(&mut self.spans);
-        self.drain();
+        self.drain_inner(true);
         if !self.pending.is_empty() {
             self.flush_pending();
         }
@@ -237,9 +237,23 @@ impl Decoder {
     }
 
     fn drain(&mut self) {
+        self.drain_inner(false)
+    }
+
+    fn drain_inner(&mut self, eof: bool) {
         let spans = std::mem::take(&mut self.spans);
-        for sp in spans {
+        let mut spans = spans.into_iter().peekable();
+        while let Some(sp) = spans.next() {
             if sp.start < self.base {
+                continue;
+            }
+            // wait until the whole span (incl. trailing margin) has arrived
+            if !eof && sp.end > self.base + self.hist.len() as u64 {
+                self.spans.push(sp);
+                self.spans.extend(spans);
+                return;
+            }
+            if sp.start >= self.base + self.hist.len() as u64 {
                 continue;
             }
             let s0 = (sp.start - self.base) as usize;
