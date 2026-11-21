@@ -35,6 +35,10 @@ pub struct ReadConfig {
     pub sync_thr: f32,
     /// Initial Lorentzian PW50 (bits) for sync templates and the bootstrap channel.
     pub pw50: f64,
+    /// Also train the equalizer on blocks the inner code can correct (≤3 symbols).
+    pub train_corrected: bool,
+    /// Decision-directed training on every block with a valid ID (low-SNR bootstrap).
+    pub train_dd_all: bool,
 }
 
 impl ReadConfig {
@@ -47,6 +51,8 @@ impl ReadConfig {
             soft: true,
             sync_thr: 0.5,
             pw50: 1.8,
+            train_corrected: true,
+            train_dd_all: false,
         }
     }
 }
@@ -128,6 +134,8 @@ pub struct ReadChannel {
     sector_off: [Option<f64>; 3],
     /// Train on every track (used for extra bootstrap passes).
     pub force_train: bool,
+    /// Blocks trained after inner-RS correction (diagnostic).
+    pub corrected_trained: u64,
     /// Profiling accumulators (ns): interp, eq, viterbi, post (deframe+checks), calls.
     pub prof: [u64; 5],
 }
@@ -201,6 +209,7 @@ impl ReadChannel {
             soft_now: true,
             sector_off: [None; 3],
             force_train: false,
+            corrected_trained: 0,
             prof: [0; 5],
         }
     }
@@ -448,6 +457,13 @@ impl ReadChannel {
             self.trainer.decay(0.3);
         }
         rep
+    }
+
+    /// Start from a previously trained equalizer/target (e.g. from another tape on the
+    /// same deck). Training continues from there.
+    pub fn load_design(&mut self, d: EqDesign) {
+        self.set_design(d);
+        self.trained = true;
     }
 
     /// Solve the accumulated training statistics now (end of a forced training pass).
@@ -706,10 +722,65 @@ impl ReadChannel {
             _ => blk.id_status == IdStatus::Ok,
         };
         self.prof[3] += tp3.elapsed().as_nanos() as u64;
-        if train && blk.inner_clean && blk.id_status == IdStatus::Ok && nbytes == 90 {
-            self.train_on(n, kmin, l);
+        if train && blk.id_status == IdStatus::Ok && nbytes == 90 {
+            if blk.inner_clean || self.cfg.train_dd_all {
+                self.train_on(n, kmin, l);
+            } else if self.cfg.train_corrected {
+                // decision-directed training on ECC-corrected data: rebuild the exact NRZ
+                // sequence from the corrected bytes (sync from the pattern, 24/25 extra bits
+                // from the detector) — essential when few blocks are error-free.
+                let mut cw = [0u8; 85];
+                cw.copy_from_slice(&blk.bytes[5..90]);
+                if let Ok(info) = ecc::RsCode::dv_inner().decode(&mut cw, &[]) {
+                    if info.corrected() <= 3 {
+                        let mut fixed = blk.bytes;
+                        fixed[5..90].copy_from_slice(&cw);
+                        self.reencode_bits(j0, &fixed, 90);
+                        self.train_on(n, kmin, l);
+                        self.corrected_trained += 1;
+                    }
+                }
+            }
         }
         blk
+    }
+
+    /// Overwrite `self.bits` (from index `j0`, laid out as for `deframe`) with the NRZ
+    /// sequence that encodes `bytes` (de-randomized, positions 2..nbytes), keeping the
+    /// detected sync polarity and 24/25 extra bits.
+    fn reencode_bits(&mut self, j0: usize, bytes: &[u8; 90], nbytes: usize) {
+        let a = &mut self.bits[j0..];
+        // d_k = a_k ^ a_{k-2}, k relative to the sync start; a[k + 2] holds a_k
+        let ncw = nbytes / 3;
+        let nbits = ncw * 25;
+        let mut d = vec![0u8; nbits];
+        for k in 0..nbits {
+            d[k] = a[k + 2] ^ a[k];
+        }
+        let mut raw = *bytes;
+        crate::format::randomizer::apply_from_pos2(&mut raw[2..nbytes]);
+        let put = |start: usize, v: u8, d: &mut [u8]| {
+            for i in 0..8 {
+                d[start + i] = (v >> (7 - i)) & 1;
+            }
+        };
+        put(17, raw[2], &mut d);
+        for c in 1..ncw {
+            let base = c * 25 + 1;
+            put(base, raw[3 * c], &mut d);
+            put(base + 8, raw[3 * c + 1], &mut d);
+            put(base + 16, raw[3 * c + 2], &mut d);
+        }
+        // sync: take the pattern with the detected polarity
+        let pat = crate::format::SYNC_F;
+        let agree = (0..17).filter(|&i| a[i + 2] == pat.bit(i)).count();
+        let inv = agree < 9;
+        for i in 0..17 {
+            a[i + 2] = pat.bit(i) ^ inv as u8;
+        }
+        for k in 17..nbits {
+            a[k + 2] = a[k] ^ d[k];
+        }
     }
 
     /// Add the just-decoded block (decisions assumed correct) to the LS trainer.

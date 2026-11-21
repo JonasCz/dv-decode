@@ -136,3 +136,16 @@ Next steps:
 * Noise-predictive Viterbi / longer GPR targets; SOVA speed-up; interpolator cost.
 * Determinism of threaded mode (workers adapt independently).
 * PAL (625-50) sector table verification, DVCAM/LP (crosstalk), HDV payload.
+
+### PAL LP test (rfA_pal-lp-test-2, 2026-11-21)
+* Signal 4× lower than the NTSC capture (8.8 vs 35.7 ADC codes in-band), gap noise floor 2.3 vs 5 codes.
+  The floor scales with the deck, so it is head-preamp noise, not ADC noise: extra gain after the
+  head amp would not help. Residual SNR after equalization 14.5 dB vs 21 dB (NTSC); ~3.5 dB is
+  inherent to LP's narrower track, the rest is this deck (heads/tracking). Residual is white and
+  not pattern-dependent (no nonlinear distortion). Result: ~3.5 % BER, below the decoding cliff.
+* The reference DV (2002, another deck) has errors in only 96/42429 frames, so the tape is fine.
+* Added: decision-directed training fallback when verified-data training starves, training on
+  inner-RS-corrected blocks, `--eq-init/--eq-save`.
+* Ideas for weak reads: per-head equalizers (heads in different condition), multi-read combining
+  (average aligned equalized samples of re-reads: +3 dB per doubling, noise is independent),
+  soft iterative product decoding (Chase-Pyndiah, ~1-2 dB), DDNP/NPML (~0.5 dB).

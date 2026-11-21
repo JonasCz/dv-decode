@@ -15,6 +15,31 @@ pub struct EqDesign {
 }
 
 impl EqDesign {
+    /// Plain-text serialization: three lines `w ...`, `dc ...`, `target ...`.
+    pub fn to_text(&self) -> String {
+        let j = |v: &[f32]| v.iter().map(|x| format!("{x}")).collect::<Vec<_>>().join(" ");
+        format!("w {}
+dc {}
+target {}
+", j(&self.w), self.dc, j(&self.target))
+    }
+    pub fn from_text(s: &str) -> Option<Self> {
+        let (mut w, mut dc, mut target) = (None, None, None);
+        for line in s.lines() {
+            let mut it = line.split_whitespace();
+            let key = it.next()?;
+            let vals: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+            match key {
+                "w" => w = Some(vals),
+                "dc" => dc = vals.first().copied(),
+                "target" => target = Some(vals),
+                _ => {}
+            }
+        }
+        let (w, target) = (w?, target?);
+        (w.len() % 2 == 1 && target.len() % 2 == 1).then_some(EqDesign { w, dc: dc.unwrap_or(0.0), target })
+    }
+
     pub fn half(&self) -> usize {
         (self.w.len() - 1) / 2
     }

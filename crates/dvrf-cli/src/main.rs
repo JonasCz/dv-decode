@@ -19,10 +19,12 @@ struct Args {
     snr_db: Option<f64>,
     no_chase: bool,
     no_soft_outer: bool,
+    eq_init: Option<PathBuf>,
+    eq_save: Option<PathBuf>,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: dvrf analyze|decode <input> [-o out.dv] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [-j THREADS] [-v]");
+    eprintln!("usage: dvrf analyze|decode <input> [-o out.dv] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--tracks N] [--skip SEC] [--eq-init F] [--eq-save F] [-j THREADS] [-v]");
     std::process::exit(2)
 }
 
@@ -40,6 +42,8 @@ fn parse() -> (String, Args) {
     let mut snr_db = None;
     let mut no_chase = false;
     let mut no_soft_outer = false;
+    let mut eq_init = None;
+    let mut eq_save = None;
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -51,6 +55,8 @@ fn parse() -> (String, Args) {
             "-v" => verbose = true,
             "--snr" => snr_db = it.next().and_then(|v| v.parse().ok()),
             "--no-chase" => no_chase = true,
+            "--eq-init" => eq_init = it.next().map(PathBuf::from),
+            "--eq-save" => eq_save = it.next().map(PathBuf::from),
             "--no-soft-outer" => no_soft_outer = true,
             "-o" => output = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-j" | "--threads" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
@@ -60,7 +66,7 @@ fn parse() -> (String, Args) {
     }
     let input = input.unwrap_or_else(|| usage());
     let fmt = fmt.or_else(|| SampleFormat::from_path(&input)).unwrap_or(SampleFormat::S16);
-    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads, output, snr_db, no_chase, no_soft_outer })
+    (cmd, Args { input, fs, fmt, system, max_tracks, skip_s, verbose, threads, output, snr_db, no_chase, no_soft_outer, eq_init, eq_save })
 }
 
 fn main() {
@@ -162,6 +168,11 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     cfg.ecc.inner_erasure_trials = !a.no_chase;
     cfg.ecc.soft_outer = !a.no_soft_outer;
     let mut dec = Decoder::new(cfg);
+    if let Some(p) = &a.eq_init {
+        let txt = std::fs::read_to_string(p).expect("read --eq-init");
+        let d = dvrf_core::phy::eq::EqDesign::from_text(&txt).expect("parse --eq-init");
+        dec.read_channel_mut().load_design(d);
+    }
     let mut src = RawFileSource::open(&a.input, a.fmt).expect("open input");
     src.seek_sample((a.skip_s * a.fs) as u64).unwrap();
     let mut chunk = vec![0f32; 1 << 20];
@@ -277,7 +288,10 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
         pf[3] / nt / 1000
     );
     println!("front end: read+convert {:.0} ms, hpf {} ms, segment {} ms, dispatch/inline {} ms", t_read as f64 / 1e6, dec.prof[0] / 1_000_000, dec.prof[1] / 1_000_000, dec.prof[2] / 1_000_000);
-    println!("target {:?}", dec.read_channel().design().target);
+    println!("target {:?} | blocks trained after correction: {}", dec.read_channel().design().target, dec.read_channel().corrected_trained);
+    if let Some(p) = &a.eq_save {
+        std::fs::write(p, dec.read_channel().design().to_text()).expect("write --eq-save");
+    }
 }
 
 fn gauss(s: &mut u64) -> f32 {

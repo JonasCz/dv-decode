@@ -140,6 +140,10 @@ impl Decoder {
     }
 
     /// The master read channel (bootstrap / single-threaded decoding).
+    pub fn read_channel_mut(&mut self) -> &mut ReadChannel {
+        &mut self.rc
+    }
+
     pub fn read_channel(&self) -> &ReadChannel {
         &self.rc
     }
@@ -304,6 +308,24 @@ impl Decoder {
 
     fn flush_pending(&mut self) {
         let pend = std::mem::take(&mut self.pending);
+        if !self.rc.is_trained() {
+            // Low SNR: hardly any block is error-free, so verified-data training starves.
+            // Fall back to decision-directed training on every block with a valid ID;
+            // least squares still converges to the right channel at moderate bit error rates.
+            let dd = self.rc.cfg.train_dd_all;
+            self.rc.cfg.train_dd_all = true;
+            for _ in 0..2 {
+                self.rc.force_train = true;
+                let mut blocks = Vec::new();
+                for (_, _, samples) in pend.iter().take(4) {
+                    blocks.clear();
+                    self.rc.read_track(samples, &mut blocks);
+                }
+                self.rc.force_train = false;
+                self.rc.retrain_now();
+            }
+            self.rc.cfg.train_dd_all = dd;
+        }
         // extra training passes over the buffered tracks: each pass decodes more blocks
         // cleanly with the improved channel, giving more (and better) training data
         for _ in 0..2 {
