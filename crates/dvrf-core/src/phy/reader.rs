@@ -1,0 +1,512 @@
+//! Per-track read channel: sync acquisition, ID-anchored timing, equalization,
+//! Viterbi detection and deframing into [`RawSyncBlock`]s.
+//!
+//! Strategy (robust to dropouts and damaged syncs):
+//! 1. Matched-filter scan for sync patterns over the track span.
+//! 2. Decode each hit; blocks whose ID parity checks give (sync block number, position)
+//!    anchor points.
+//! 3. Per sector, fit a straight line bit-position → sample-position (local bit rate).
+//! 4. Every expected sync block is (re)decoded at its fitted position — so blocks with a
+//!    destroyed sync pattern are still recovered.
+//! 5. Inner-RS-clean blocks train the joint equalizer / GPR target (least squares).
+
+use crate::ecc::{self, IdCheck};
+use crate::format::{SYNC_D, SYNC_F, SectorKind, TrackFormat};
+
+use super::deframe::deframe;
+use super::eq::{EqDesign, LsTrainer};
+use super::interp::Interpolator;
+use super::sync::{SyncDetector, SyncHit, lorentzian};
+use super::viterbi::{Viterbi, transition_to_nrz};
+
+#[derive(Clone, Debug)]
+pub struct ReadConfig {
+    /// Samples per channel bit (fs / 41.85 MHz).
+    pub sps: f64,
+    /// Equalizer half-length in T/2 taps (total taps = 2·half+1).
+    pub eq_half: usize,
+    /// GPR target length (odd, transition domain); Viterbi has 2^len states.
+    pub target_len: usize,
+    /// Learn the target jointly with the equalizer (otherwise EPR4-like fixed target).
+    pub learn_target: bool,
+    /// Produce SOVA reliabilities.
+    pub soft: bool,
+    /// Sync matched-filter threshold (normalized correlation).
+    pub sync_thr: f32,
+    /// Initial Lorentzian PW50 (bits) for sync templates and the bootstrap channel.
+    pub pw50: f64,
+}
+
+impl ReadConfig {
+    pub fn new(sample_rate: f64) -> Self {
+        ReadConfig {
+            sps: sample_rate / crate::format::CHANNEL_BIT_RATE,
+            eq_half: 12,
+            target_len: 5,
+            learn_target: true,
+            soft: true,
+            sync_thr: 0.5,
+            pw50: 1.8,
+        }
+    }
+}
+
+/// One detected sync block (bytes de-randomized, not yet error corrected).
+#[derive(Clone, Debug)]
+pub struct RawSyncBlock {
+    pub kind: SectorKind,
+    /// Sync block number (from ID if valid, else from position).
+    pub syb: u8,
+    /// ID0, ID1, IDP as read (after BCH correction if correctable).
+    pub id: [u8; 3],
+    pub id_status: IdStatus,
+    pub nbytes: u8,
+    pub bytes: [u8; 90],
+    /// Per-byte reliability (min SOVA reliability of the byte's bits; larger = better).
+    pub rel: [f32; 90],
+    /// Inner code syndromes are zero (or, for pre/post-sync blocks, ID is clean).
+    pub inner_clean: bool,
+    /// Fractional sample position of the sync (relative to the track span start).
+    pub pos: f64,
+    /// Sync correlation at `pos` (0 if decoded blind from a predicted position).
+    pub sync_score: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdStatus {
+    Ok,
+    Corrected,
+    /// ID unusable; `syb` was inferred from position.
+    Inferred,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackReport {
+    pub sync_hits: usize,
+    pub audio: SectorStats,
+    pub video: SectorStats,
+    pub subcode: SectorStats,
+    /// Mean squared equalizer error on clean blocks (target units).
+    pub eq_mse: f32,
+    /// Fitted samples per bit in the video sector.
+    pub video_sps: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SectorStats {
+    pub expected: usize,
+    pub found: usize,
+    pub id_ok: usize,
+    pub clean: usize,
+}
+
+const LEAD: isize = 12;
+
+pub struct ReadChannel {
+    pub cfg: ReadConfig,
+    fmt: Box<dyn TrackFormat>,
+    ip: Interpolator,
+    det_f: SyncDetector,
+    det_d: SyncDetector,
+    design: EqDesign,
+    vit: Viterbi,
+    trainer: LsTrainer,
+    trained: bool,
+    tracks_seen: usize,
+    rate: f64,
+    // scratch
+    x2: Vec<f32>,
+    y: Vec<f32>,
+    bits: Vec<u8>,
+    relb: Vec<f32>,
+    mse_acc: (f64, usize),
+}
+
+fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
+    let s = syb as u32;
+    match kind {
+        SectorKind::Audio => match s {
+            0 | 1 => Some(50 * s),
+            2..=15 => Some(100 + 750 * (s - 2)),
+            16 => Some(100 + 750 * 14),
+            _ => None,
+        },
+        SectorKind::Video => match s {
+            17 | 18 => Some(50 * (s - 17)),
+            19..=167 => Some(100 + 750 * (s - 19)),
+            168 => Some(100 + 750 * 149),
+            _ => None,
+        },
+        SectorKind::Subcode => (s < 12).then_some(100 * s),
+        SectorKind::Iti => None,
+    }
+}
+
+fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
+    match (kind, syb) {
+        (SectorKind::Subcode, _) => 12,
+        (SectorKind::Audio, 0 | 1 | 16) | (SectorKind::Video, 17 | 18 | 168) => 6,
+        _ => 90,
+    }
+}
+
+fn syb_range(kind: SectorKind) -> std::ops::RangeInclusive<u8> {
+    match kind {
+        SectorKind::Audio => 0..=16,
+        SectorKind::Video => 17..=168,
+        SectorKind::Subcode => 0..=11,
+        SectorKind::Iti => 1..=0,
+    }
+}
+
+impl ReadChannel {
+    pub fn new(cfg: ReadConfig, fmt: Box<dyn TrackFormat>) -> Self {
+        let det_f = SyncDetector::new(SYNC_F, cfg.sps, cfg.pw50);
+        let det_d = SyncDetector::new(SYNC_D, cfg.sps, cfg.pw50);
+        // bootstrap: no equalization, 7-tap Lorentzian transition response
+        let boot: Vec<f32> = (-3..=3).map(|i| lorentzian(i as f64, cfg.pw50) as f32).collect();
+        let design = EqDesign::identity(cfg.eq_half, boot);
+        let vit = Viterbi::new(&transition_to_nrz(&design.target), cfg.soft);
+        let ntaps = 2 * cfg.eq_half + 1;
+        let trainer = LsTrainer::new(ntaps, cfg.target_len, cfg.learn_target, epr_target(cfg.target_len));
+        let rate = cfg.sps;
+        ReadChannel {
+            cfg,
+            fmt,
+            ip: Interpolator::new(),
+            det_f,
+            det_d,
+            design,
+            vit,
+            trainer,
+            trained: false,
+            tracks_seen: 0,
+            rate,
+            x2: Vec::new(),
+            y: Vec::new(),
+            bits: Vec::new(),
+            relb: Vec::new(),
+            mse_acc: (0.0, 0),
+        }
+    }
+
+    pub fn format(&self) -> &dyn TrackFormat {
+        self.fmt.as_ref()
+    }
+
+    pub fn design(&self) -> &EqDesign {
+        &self.design
+    }
+
+    pub fn is_trained(&self) -> bool {
+        self.trained
+    }
+
+    /// Decode one track span (high-passed samples). Blocks are appended to `out`.
+    pub fn read_track(&mut self, x: &[f32], out: &mut Vec<RawSyncBlock>) -> TrackReport {
+        let mut rep = TrackReport::default();
+        self.mse_acc = (0.0, 0);
+        let sps = self.rate;
+        let len = x.len() as f64;
+        // 1. scan
+        let mut hits_f = Vec::new();
+        let mut hits_d = Vec::new();
+        let min_dist = 40.0 * sps;
+        self.det_f.scan(x, 0.0, len * 0.985, self.cfg.sync_thr, min_dist, &mut hits_f);
+        self.det_d.scan(x, len * 0.88, len, self.cfg.sync_thr, min_dist, &mut hits_d);
+        rep.sync_hits = hits_f.len() + hits_d.len();
+
+        let training = !self.trained || self.tracks_seen % 8 == 0;
+
+        // 2. decode hits, gather anchors per sector
+        let mut anchors: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (hits, is_d) in [(&hits_f, false), (&hits_d, true)] {
+            for h in hits.iter() {
+                let nb = if is_d { 12 } else { 90 };
+                let kind0 = if is_d { SectorKind::Subcode } else { SectorKind::Video };
+                let blk = self.decode_block(x, h.pos, sps, nb, kind0, 0, false);
+                if blk.id_status != IdStatus::Ok {
+                    continue;
+                }
+                let (kind, syb) = if is_d {
+                    (SectorKind::Subcode, blk.id[1] & 0x0f)
+                } else if blk.id[1] <= 16 {
+                    (SectorKind::Audio, blk.id[1])
+                } else {
+                    (SectorKind::Video, blk.id[1])
+                };
+                if let Some(bp) = bitpos(kind, syb) {
+                    anchors[sector_index(kind)].push((bp, h.pos));
+                }
+            }
+        }
+
+        // 3./4. per sector fit and decode every expected block
+        for kind in [SectorKind::Audio, SectorKind::Video, SectorKind::Subcode] {
+            let si = sector_index(kind);
+            let Some((p0, r)) = fit_line(&anchors[si], sps) else {
+                continue;
+            };
+            if kind == SectorKind::Video {
+                rep.video_sps = r;
+            }
+            let st = match kind {
+                SectorKind::Audio => &mut rep.audio,
+                SectorKind::Video => &mut rep.video,
+                _ => &mut rep.subcode,
+            };
+            let mut stats = SectorStats::default();
+            for syb in syb_range(kind) {
+                let bp = bitpos(kind, syb).unwrap();
+                let pred = p0 + bp as f64 * r;
+                if pred < 0.0 || pred + 800.0 * r > len {
+                    continue;
+                }
+                stats.expected += 1;
+                let nb = nbytes_of(kind, syb);
+                // refine with local sync search (±3 bits)
+                let det = if kind == SectorKind::Subcode { &self.det_d } else { &self.det_f };
+                let hit = det.best_in(x, pred - 3.0 * r, pred + 3.0 * r);
+                let (pos, score) = match hit {
+                    Some(SyncHit { pos, score }) if score.abs() > 0.4 => (pos, score.abs()),
+                    _ => (pred, 0.0),
+                };
+                let mut blk = self.decode_block(x, pos, r, nb, kind, syb, training);
+                if !blk.inner_clean && score > 0.0 && (pos - pred).abs() > 0.3 * r {
+                    // try the predicted position as well
+                    let b2 = self.decode_block(x, pred, r, nb, kind, syb, training);
+                    if b2.inner_clean || (b2.id_status == IdStatus::Ok && blk.id_status != IdStatus::Ok) {
+                        blk = b2;
+                    }
+                }
+                blk.sync_score = score;
+                if score > 0.0 {
+                    stats.found += 1;
+                }
+                if blk.id_status != IdStatus::Inferred {
+                    stats.id_ok += 1;
+                }
+                if blk.inner_clean {
+                    stats.clean += 1;
+                }
+                out.push(blk);
+            }
+            *st = stats;
+        }
+        if self.mse_acc.1 > 0 {
+            rep.eq_mse = (self.mse_acc.0 / self.mse_acc.1 as f64) as f32;
+        }
+        if rep.video_sps > 0.0 {
+            self.rate += 0.3 * (rep.video_sps - self.rate);
+        }
+        // 5. retrain
+        self.tracks_seen += 1;
+        if training && self.trainer.count > 30_000 {
+            if let Some(d) = self.trainer.solve() {
+                self.set_design(d);
+                self.trained = true;
+            }
+            self.trainer.decay(0.3);
+        }
+        rep
+    }
+
+    fn set_design(&mut self, d: EqDesign) {
+        let c = transition_to_nrz(&d.target);
+        if c.len() - 1 != self.vit.memory() {
+            self.vit = Viterbi::new(&c, self.cfg.soft);
+        } else {
+            self.vit.set_taps(&c);
+        }
+        self.design = d;
+    }
+
+    /// Decode a block whose sync bit-0 instant is at sample `pos`, `r` samples/bit.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block(&mut self, x: &[f32], pos: f64, r: f64, nbytes: usize, kind: SectorKind, syb_hint: u8, train: bool) -> RawSyncBlock {
+        let nbits = (nbytes / 3 * 25) as isize;
+        let kmin = -LEAD;
+        let n = (nbits + 2 * LEAD) as usize;
+        let h = self.design.half();
+        let m = 2 * n + 2 * h;
+        self.x2.resize(m, 0.0);
+        let start = pos + (kmin as f64 - h as f64 / 2.0) * r;
+        self.ip.resample(x, start, r / 2.0, &mut self.x2);
+        // AGC
+        let ms = self.x2.iter().map(|v| v * v).sum::<f32>() / m as f32;
+        let g = 1.0 / (ms.sqrt() + 1e-12);
+        for v in self.x2.iter_mut() {
+            *v *= g;
+        }
+        self.y.resize(n, 0.0);
+        self.design.apply(&self.x2, h, n, &mut self.y);
+        self.bits.resize(n, 0);
+        self.relb.resize(n, 0.0);
+        if self.cfg.soft {
+            self.vit.detect(&self.y, &mut self.bits, Some(&mut self.relb));
+        } else {
+            self.vit.detect(&self.y, &mut self.bits, None);
+        }
+        let l = self.design.target_l() as isize;
+        // bits[j] = a_{kmin + l + j}
+        let j0 = (-2 - kmin - l) as usize;
+        let mut blk = RawSyncBlock {
+            kind,
+            syb: syb_hint,
+            id: [0; 3],
+            id_status: IdStatus::Inferred,
+            nbytes: nbytes as u8,
+            bytes: [0; 90],
+            rel: [0.0; 90],
+            inner_clean: false,
+            pos,
+            sync_score: 0.0,
+        };
+        let rel_opt = if self.cfg.soft { Some(&self.relb[j0..]) } else { None };
+        deframe(&self.bits[j0..], rel_opt, nbytes, &mut blk.bytes, Some(&mut blk.rel));
+        let (id0, id1, idp) = (blk.bytes[2], blk.bytes[3], blk.bytes[4]);
+        match ecc::id_check(id0, id1, idp) {
+            IdCheck::Ok => {
+                blk.id = [id0, id1, idp];
+                blk.id_status = IdStatus::Ok;
+            }
+            IdCheck::Corrected { id0, id1, idp, .. } => {
+                blk.id = [id0, id1, idp];
+                blk.id_status = IdStatus::Corrected;
+            }
+            IdCheck::Uncorrectable => {
+                blk.id = [id0, id1, idp];
+            }
+        }
+        if blk.id_status != IdStatus::Inferred {
+            let s = if kind == SectorKind::Subcode { blk.id[1] & 0x0f } else { blk.id[1] };
+            if syb_hint == 0 && kind != SectorKind::Subcode || s == syb_hint {
+                blk.syb = s;
+            } else if blk.id_status == IdStatus::Corrected {
+                blk.id_status = IdStatus::Inferred;
+            }
+        }
+        let mut synd = [0u8; 16];
+        blk.inner_clean = match nbytes {
+            90 => ecc::RsCode::dv_inner().syndromes(&blk.bytes[5..90], &mut synd),
+            12 => {
+                let mut b = [0u8; 7];
+                b.copy_from_slice(&blk.bytes[5..12]);
+                ecc::rs::subcode_check(&b)
+            }
+            _ => blk.id_status == IdStatus::Ok,
+        };
+        if train && blk.inner_clean && blk.id_status == IdStatus::Ok && nbytes == 90 {
+            self.train_on(n, kmin, l);
+        }
+        blk
+    }
+
+    /// Add the just-decoded block (decisions assumed correct) to the LS trainer.
+    fn train_on(&mut self, n: usize, kmin: isize, l: isize) {
+        let h = self.design.half();
+        let tl = self.cfg.target_len as isize;
+        let tlh = (tl - 1) / 2;
+        // a_k = bits[k - kmin - l]; valid k in [kmin+l, kmin+l+n)
+        let a = |k: isize| -> f32 {
+            let j = k - kmin - l;
+            2.0 * self.bits[j as usize] as f32 - 1.0
+        };
+        let mut tv = [0f32; 15];
+        let ntaps = 2 * h + 1;
+        let mut se = 0.0f64;
+        let mut cnt = 0usize;
+        let lo = kmin + l + tlh + 2;
+        let hi = kmin + l + n as isize - tlh - 1;
+        let mut k = lo;
+        while k < hi {
+            for i in 0..tl {
+                let kk = k + tlh - i;
+                tv[i as usize] = (a(kk) - a(kk - 1)) * 0.5;
+            }
+            let c = 2 * (k - kmin) as usize + h; // center index in x2 for bit k
+            let xs = &self.x2[c - h..c - h + ntaps];
+            // track current MSE vs current design
+            let yk = self.y[(k - kmin) as usize];
+            let lc = self.design.target_l() as isize;
+            let mut z = 0.0f32;
+            for (i, f) in self.design.target.iter().enumerate() {
+                let kk = k + lc - i as isize;
+                if kk - 1 >= kmin + l && kk < kmin + l + n as isize {
+                    z += f * (a(kk) - a(kk - 1)) * 0.5;
+                }
+            }
+            se += ((yk - z) as f64).powi(2);
+            cnt += 1;
+            let (xs_v, t_v) = (xs.to_vec(), tv[..tl as usize].to_vec());
+            self.trainer.add(&xs_v, &t_v);
+            k += 3;
+        }
+        self.mse_acc.0 += se;
+        self.mse_acc.1 += cnt;
+    }
+}
+
+fn sector_index(k: SectorKind) -> usize {
+    match k {
+        SectorKind::Audio => 0,
+        SectorKind::Video => 1,
+        _ => 2,
+    }
+}
+
+fn epr_target(len: usize) -> Vec<f32> {
+    // binomial taps (PR4 -> EPR4 -> ...) normalized to center 1
+    let mut c = vec![1.0f64];
+    for _ in 1..len {
+        let mut n = vec![0.0; c.len() + 1];
+        for (i, v) in c.iter().enumerate() {
+            n[i] += v;
+            n[i + 1] += v;
+        }
+        c = n;
+    }
+    let mx = c[len / 2];
+    c.iter().map(|v| (v / mx) as f32).collect()
+}
+
+/// Robust LS fit of sample = p0 + bit·r. Falls back to nominal rate with one point.
+fn fit_line(pts: &[(u32, f64)], nominal: f64) -> Option<(f64, f64)> {
+    if pts.is_empty() {
+        return None;
+    }
+    let mut use_: Vec<(f64, f64)> = pts.iter().map(|&(b, p)| (b as f64, p)).collect();
+    // consensus on offset with nominal rate first (median of p - b*nominal)
+    let mut offs: Vec<f64> = use_.iter().map(|(b, p)| p - b * nominal).collect();
+    offs.sort_by(|a, b| a.total_cmp(b));
+    let med = offs[offs.len() / 2];
+    let tol = 120.0 * nominal; // allows ~0.1% rate error over a sector
+    use_.retain(|(b, p)| (p - b * nominal - med).abs() < tol);
+    let mut p0 = med;
+    let mut r = nominal;
+    for _ in 0..3 {
+        if use_.len() < 2 {
+            break;
+        }
+        let n = use_.len() as f64;
+        let mb = use_.iter().map(|v| v.0).sum::<f64>() / n;
+        let mp = use_.iter().map(|v| v.1).sum::<f64>() / n;
+        let sbb = use_.iter().map(|v| (v.0 - mb).powi(2)).sum::<f64>();
+        if sbb < 1.0 {
+            p0 = mp - mb * r;
+            break;
+        }
+        let sbp = use_.iter().map(|v| (v.0 - mb) * (v.1 - mp)).sum::<f64>();
+        r = sbp / sbb;
+        p0 = mp - mb * r;
+        let before = use_.len();
+        use_.retain(|(b, p)| (p - (p0 + b * r)).abs() < 2.0 * nominal);
+        if use_.len() == before {
+            break;
+        }
+    }
+    if (r / nominal - 1.0).abs() > 0.01 {
+        r = nominal;
+    }
+    Some((p0, r))
+}

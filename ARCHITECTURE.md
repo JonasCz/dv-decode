@@ -8,6 +8,15 @@ Goals: realtime or faster, streaming-capable, better error recovery than a deck
 across re-reads of the same tape area), and abstractions that cover DV SD
 (525-60 / 625-50), DVCAM, and later HDV (same physical track format, different payload).
 
+## Requirements (from the project owner)
+
+* Sample-rate and bit-depth agnostic input. Nothing may assume 80 MSPS or 16 bit: sources
+  deliver normalized `f32`, and all DSP is parameterized by samples-per-channel-bit
+  (`fs / 41.85 MHz`, typically 1.6–4). The 80 MSPS capture is just the first test vector.
+* 525-60 (NTSC) and 625-50 (PAL) both first-class; DVCAM and HDV later via `TrackFormat`.
+* Once working: maximize error recovery on real captures, then optimize throughput with
+  benchmarks (target ≥ realtime: 41.85 Mbit/s of channel bits).
+
 ## Crates
 
 | crate | role |
