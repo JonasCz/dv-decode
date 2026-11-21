@@ -1,0 +1,7 @@
+/docs/
+/target/
+*.s16
+*.dv
+*.mkv
+/out/
+/scratch/

@@ -1,0 +1,9 @@
+[package]
+name = "dvrf-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sample sources and output sinks (raw .s16 files, .dv writer, reports)."
+
+[dependencies]
+dvrf-core = { path = "../dvrf-core" }

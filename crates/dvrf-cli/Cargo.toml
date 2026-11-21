@@ -1,0 +1,13 @@
+[package]
+name = "dvrf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dvrf"
+path = "src/main.rs"
+
+[dependencies]
+dvrf-core = { path = "../dvrf-core" }
+dvrf-io = { path = "../dvrf-io" }
