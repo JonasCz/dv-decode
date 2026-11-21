@@ -138,12 +138,13 @@ Next steps:
 * PAL (625-50) sector table verification, DVCAM/LP (crosstalk), HDV payload.
 
 ### PAL LP test (rfA_pal-lp-test-2, 2026-11-21)
-* Signal 4× lower than the NTSC capture (8.8 vs 35.7 ADC codes in-band), gap noise floor 2.3 vs 5 codes.
-  The floor scales with the deck, so it is head-preamp noise, not ADC noise: extra gain after the
-  head amp would not help. Residual SNR after equalization 14.5 dB vs 21 dB (NTSC); ~3.5 dB is
-  inherent to LP's narrower track, the rest is this deck (heads/tracking). Residual is white and
-  not pattern-dependent (no nonlinear distortion). Result: ~3.5 % BER, below the decoding cliff.
-* The reference DV (2002, another deck) has errors in only 96/42429 frames, so the tape is fine.
+* Signal 4× lower than the NTSC capture (8.8 vs 35.7 ADC codes in-band). Above 27 MHz (past the
+  anti-alias filter) both captures show the same floor (~9–10 dB codes²/bin) = MISRC/ADC noise.
+  PAL LP in-band gap noise is only ~2 dB above that floor, i.e. the capture is ADC-noise limited
+  (the deck's own preamp noise is ~4–5 dB below it, which is why the deck plays the tape fine).
+  Residual SNR after equalization 14.5 dB vs 21 dB (NTSC), ≈3.5 % BER, below the decoding cliff.
+  Fix: ~+15–20 dB low-noise analog gain before the MISRC (or a hotter tap point) → ~+5 dB SNR.
+* The reference DV (same deck) has errors in only 96/42429 frames: tape and deck are fine.
 * Added: decision-directed training fallback when verified-data training starves, training on
   inner-RS-corrected blocks, `--eq-init/--eq-save`.
 * Ideas for weak reads: per-head equalizers (heads in different condition), multi-read combining
