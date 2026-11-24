@@ -202,12 +202,18 @@ impl Hd2Demux {
         self.now = t;
         self.stats.sbs += 1;
         let kind = SbKind::parse(sb[0]);
-        if !matches!(kind, SbKind::Aux { .. }) {
+        // Search / reserved headers do not occur in a normal-speed stream: they are
+        // corrupted SBs that slipped through the ECC. Treat them like a missing SB (the
+        // open AUX group stays open; the CC jump of the next SB flags the damage).
+        if !matches!(kind, SbKind::Aux { .. } | SbKind::Search | SbKind::Reserved) {
             self.close_aux();
         }
         match kind {
             SbKind::Null => self.stats.null_sbs += 1,
-            SbKind::Search => self.stats.search_sbs += 1,
+            SbKind::Search => {
+                self.stats.search_sbs += 1;
+                self.stats.sbs_invalid += 1;
+            }
             SbKind::Reserved => {
                 self.stats.sbs_invalid += 1;
             }
@@ -333,14 +339,34 @@ impl Hd2Demux {
             Some(g) => !packs_complete(&g.buf) || !matches!(first_kw, kw::AUDIO_FRAME | kw::VIDEO_FRAME | kw::ECCTB),
             None => false,
         };
-        if !continuing {
-            self.close_aux();
-            let kind = match first_kw {
+        let kind = if continuing {
+            self.aux.as_ref().unwrap().kind
+        } else {
+            match first_kw {
                 kw::AUDIO_FRAME => GroupKind::A,
                 kw::VIDEO_FRAME => GroupKind::V,
                 kw::ECCTB => GroupKind::Sys,
                 _ => GroupKind::Other,
-            };
+            }
+        };
+        let idx = match kind {
+            GroupKind::A => Some(CC_AUX_A),
+            GroupKind::V => Some(CC_AUX_V),
+            _ => None,
+        };
+        // SBs lost between the previous SB of this stream and this one belong to the group
+        // that was open (a continuation lost) or to the one that is about to be closed (its
+        // tail lost), never to the group that starts here.
+        let lost = idx.map_or(0, |i| self.cc_lost(i, cc));
+        if lost > 0 {
+            if let Some(g) = self.aux.as_mut() {
+                if g.kind == kind {
+                    g.damaged = true;
+                }
+            }
+        }
+        if !continuing {
+            self.close_aux();
             if kind == GroupKind::Other {
                 self.stats.orphan_sbs += 1;
                 return;
@@ -348,19 +374,8 @@ impl Hd2Demux {
             self.aux = Some(AuxGroup { kind, buf: Vec::new(), t_start: t, t_last: t, damaged: false });
         }
         let g = self.aux.as_mut().unwrap();
-        let idx = match g.kind {
-            GroupKind::A => Some(CC_AUX_A),
-            GroupKind::V => Some(CC_AUX_V),
-            _ => None,
-        };
         g.buf.extend_from_slice(bytes);
         g.t_last = t;
-        if let Some(idx) = idx {
-            let lost = self.cc_lost(idx, cc);
-            if lost > 0 {
-                self.aux.as_mut().unwrap().damaged = true;
-            }
-        }
     }
 
     fn close_aux(&mut self) {
@@ -385,5 +400,76 @@ impl Hd2Demux {
         }
         let info = PackInfo::parse(audio, &g.buf);
         self.events.push(Hd2Event::Pes(PesUnit { kind, data: g.buf, t_start: g.t_start, t_end: g.t_last, info }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn aux_sb(cc: u8, bytes: &[u8]) -> [u8; 96] {
+        let mut sb = [0u8; 96];
+        sb[0] = 0x20 | cc;
+        sb[1] = bytes.len() as u8;
+        sb[2..2 + bytes.len()].copy_from_slice(bytes);
+        sb
+    }
+
+    /// AUX-V group: frame pack (59) + 2 more packs in the continuation SB.
+    fn v_start() -> Vec<u8> {
+        let mut b = vec![kw::VIDEO_FRAME, 57];
+        b.extend(std::iter::repeat_n(0xFF, 57));
+        b.extend_from_slice(&[0x01, 0, 0, 0, 0, 0x4A, 15]);
+        b.extend(std::iter::repeat_n(0xFF, 15));
+        b
+    }
+    fn v_cont() -> Vec<u8> {
+        let mut b = vec![0x4B, 15];
+        b.extend(std::iter::repeat_n(0xFF, 15));
+        b.extend_from_slice(&[0x49, 15]);
+        b.extend(std::iter::repeat_n(0xFF, 15));
+        b
+    }
+    fn count(d: &mut Hd2Demux) -> (usize, usize) {
+        let ev = d.finish();
+        (
+            ev.iter().filter(|e| matches!(e, Hd2Event::Pes(_))).count(),
+            ev.iter().filter(|e| matches!(e, Hd2Event::Damaged { .. })).count(),
+        )
+    }
+
+    #[test]
+    fn aux_group_spanning_two_sbs_is_complete() {
+        let mut d = Hd2Demux::new();
+        d.sb(&aux_sb(2, &v_start()), 0.0);
+        d.sb(&aux_sb(3, &v_cont()), 1.0);
+        d.sb(&aux_sb(4, &v_start()), 2.0);
+        d.sb(&aux_sb(5, &v_cont()), 3.0);
+        assert_eq!(count(&mut d), (2, 0));
+    }
+
+    #[test]
+    fn aux_group_with_lost_continuation_is_damaged_not_truncated() {
+        for corrupt in [false, true] {
+            let mut d = Hd2Demux::new();
+            d.sb(&aux_sb(2, &v_start()), 0.0);
+            // The continuation (cc 3) is replaced by nothing / by a corrupted search SB.
+            if corrupt {
+                let mut s = [0u8; 96];
+                s[0] = 0xC4;
+                d.sb(&s, 1.0);
+            } else {
+                d.missing(1.0);
+            }
+            d.sb(&aux_sb(4, &v_start()), 2.0);
+            d.sb(&aux_sb(5, &v_cont()), 3.0);
+            let mut ev = std::mem::take(&mut d.events);
+            ev.extend(d.finish());
+            let pes: Vec<_> = ev.iter().filter_map(|e| if let Hd2Event::Pes(p) = e { Some(p.data.len()) } else { None }).collect();
+            let dm = ev.iter().filter(|e| matches!(e, Hd2Event::Damaged { .. })).count();
+            // The first group is dropped; the second (intact) one is still emitted whole.
+            assert_eq!(pes, vec![115], "corrupt={corrupt}");
+            assert_eq!(dm, 1, "corrupt={corrupt}");
+        }
     }
 }
