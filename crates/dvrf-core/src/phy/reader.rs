@@ -39,6 +39,8 @@ pub struct ReadConfig {
     pub train_corrected: bool,
     /// Decision-directed training on every block with a valid ID (low-SNR bootstrap).
     pub train_dd_all: bool,
+    /// Attach equalized samples / decisions to every block (analysis, crosstalk work).
+    pub keep_wave: bool,
 }
 
 impl ReadConfig {
@@ -53,6 +55,7 @@ impl ReadConfig {
             pw50: 1.8,
             train_corrected: true,
             train_dd_all: false,
+            keep_wave: std::env::var("DVRF_DUMP").is_ok(),
         }
     }
 }
@@ -76,6 +79,23 @@ pub struct RawSyncBlock {
     pub pos: f64,
     /// Sync correlation at `pos` (0 if decoded blind from a predicted position).
     pub sync_score: f32,
+    /// Equalized samples and NRZ decisions (only with `ReadConfig::keep_wave`).
+    pub wave: Option<Box<BlockWave>>,
+}
+
+/// Per-block waveform data for analysis and cross-track processing.
+#[derive(Clone, Debug)]
+pub struct BlockWave {
+    /// Samples per bit used for this block.
+    pub r: f64,
+    /// Equalized values; `y[i]` belongs to bit `i + k0` (bit 0 = first sync bit).
+    pub y: Vec<f32>,
+    pub k0: i32,
+    /// NRZ decisions; `a[i]` = a_{i + a0}.
+    pub a: Vec<u8>,
+    pub a0: i32,
+    /// Target (transition domain, centered) the equalizer was trained to.
+    pub target: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,6 +706,16 @@ impl ReadChannel {
             inner_clean: false,
             pos,
             sync_score: 0.0,
+            wave: self.cfg.keep_wave.then(|| {
+                Box::new(BlockWave {
+                    r,
+                    y: self.y[..n].to_vec(),
+                    k0: kmin as i32,
+                    a: self.bits[..n].to_vec(),
+                    a0: (kmin + l) as i32,
+                    target: self.design.target.clone(),
+                })
+            }),
         };
         let rel_opt = if self.cfg.soft && self.soft_now { Some(&self.relb[j0..]) } else { None };
         deframe(&self.bits[j0..], rel_opt, nbytes, &mut blk.bytes, Some(&mut blk.rel));

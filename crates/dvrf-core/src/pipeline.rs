@@ -93,7 +93,9 @@ struct Pool {
 pub struct Decoder {
     cfg: DecoderConfig,
     seg: TrackSegmenter,
-    rc: ReadChannel,
+    /// One read channel per head (heads alternate; their responses differ, especially on
+    /// worn decks). Head = span index parity.
+    rcs: [ReadChannel; 2],
     hist: Vec<f32>,
     base: u64,
     spans: Vec<TrackSpan>,
@@ -119,12 +121,13 @@ impl Decoder {
         let sps = cfg.read.sps;
         let seg = TrackSegmenter::new(sps, cfg.format.track_period_s() * cfg.sample_rate);
         let rc = ReadChannel::new(cfg.read.clone(), Arc::new(cfg.format));
+        let rcs = [rc.clone(), rc];
         let keep = (2.5 * cfg.format.track_bits() as f64 * sps) as usize;
         let preroll = (40e-6 * cfg.sample_rate) as usize;
         Decoder {
             cfg,
             seg,
-            rc,
+            rcs,
             hist: Vec::new(),
             base: 0,
             spans: Vec::new(),
@@ -141,11 +144,27 @@ impl Decoder {
 
     /// The master read channel (bootstrap / single-threaded decoding).
     pub fn read_channel_mut(&mut self) -> &mut ReadChannel {
-        &mut self.rc
+        &mut self.rcs[0]
     }
 
     pub fn read_channel(&self) -> &ReadChannel {
-        &self.rc
+        &self.rcs[0]
+    }
+
+    /// Per-head read channels.
+    pub fn read_channels(&self) -> &[ReadChannel; 2] {
+        &self.rcs
+    }
+
+    /// Apply `f` to both heads' read channels (e.g. loading a saved equalizer).
+    pub fn for_each_read_channel(&mut self, mut f: impl FnMut(&mut ReadChannel)) {
+        for rc in self.rcs.iter_mut() {
+            f(rc);
+        }
+    }
+
+    fn trained(&self) -> bool {
+        self.rcs[0].is_trained() && self.rcs[1].is_trained()
     }
 
     /// Feed samples. Decoded tracks are appended to `out` in input order.
@@ -218,7 +237,7 @@ impl Decoder {
         let jrx = Arc::new(std::sync::Mutex::new(jrx));
         let mut handles = Vec::new();
         for _ in 0..n {
-            let mut rc = self.rc.clone();
+            let mut rcs = self.rcs.clone();
             let jrx = jrx.clone();
             let rtx = rtx.clone();
             let ecc = self.cfg.ecc.clone();
@@ -229,7 +248,7 @@ impl Decoder {
                     let Ok(job) = job else { break };
                     let mut blocks = Vec::new();
                     let v = filtered(&job.samples, job.pre, hpf_hz, fs);
-                    let report = rc.read_track(&v, &mut blocks);
+                    let report = rcs[(job.index & 1) as usize].read_track(&v, &mut blocks);
                     let o = finish_track(&ecc, job.index, job.span, report, blocks);
                     if rtx.send(o).is_err() {
                         break;
@@ -267,13 +286,13 @@ impl Decoder {
             let pre = s0 - s;
             let idx = self.next_index;
             self.next_index += 1;
-            if !self.rc.is_trained() {
+            if !self.trained() {
                 // decode (this trains), and keep the samples for a second pass
                 let mut blocks = Vec::new();
                 let v = filtered(&self.hist[s..e], pre, self.cfg.hpf_hz, self.cfg.sample_rate);
-                self.rc.read_track(&v, &mut blocks);
+                self.rcs[(idx & 1) as usize].read_track(&v, &mut blocks);
                 self.pending.push((idx, sp, v));
-                if self.rc.is_trained() || self.pending.len() >= self.cfg.bootstrap_tracks {
+                if self.trained() || self.pending.len() >= 2 * self.cfg.bootstrap_tracks {
                     self.flush_pending();
                 }
                 continue;
@@ -299,7 +318,7 @@ impl Decoder {
             } else {
                 let mut blocks = Vec::new();
                 let v = filtered(&self.hist[s..e], pre, self.cfg.hpf_hz, self.cfg.sample_rate);
-                let report = self.rc.read_track(&v, &mut blocks);
+                let report = self.rcs[(idx & 1) as usize].read_track(&v, &mut blocks);
                 let o = finish_track(&self.cfg.ecc, idx, sp, report, blocks);
                 self.reorder.insert(idx, o);
             }
@@ -308,39 +327,43 @@ impl Decoder {
 
     fn flush_pending(&mut self) {
         let pend = std::mem::take(&mut self.pending);
-        if !self.rc.is_trained() {
-            // Low SNR: hardly any block is error-free, so verified-data training starves.
-            // Fall back to decision-directed training on every block with a valid ID;
-            // least squares still converges to the right channel at moderate bit error rates.
-            let dd = self.rc.cfg.train_dd_all;
-            self.rc.cfg.train_dd_all = true;
-            for _ in 0..2 {
-                self.rc.force_train = true;
-                let mut blocks = Vec::new();
-                for (_, _, samples) in pend.iter().take(4) {
-                    blocks.clear();
-                    self.rc.read_track(samples, &mut blocks);
+        for head in 0..2usize {
+            let mine: Vec<&Vec<f32>> = pend.iter().filter(|p| (p.0 & 1) as usize == head).map(|p| &p.2).collect();
+            let rc = &mut self.rcs[head];
+            if !rc.is_trained() {
+                // Low SNR: hardly any block is error-free, so verified-data training starves.
+                // Fall back to decision-directed training on every block with a valid ID;
+                // least squares still converges to the right channel at moderate bit error rates.
+                let dd = rc.cfg.train_dd_all;
+                rc.cfg.train_dd_all = true;
+                for _ in 0..2 {
+                    rc.force_train = true;
+                    let mut blocks = Vec::new();
+                    for samples in mine.iter().take(4) {
+                        blocks.clear();
+                        rc.read_track(samples, &mut blocks);
+                    }
+                    rc.force_train = false;
+                    rc.retrain_now();
                 }
-                self.rc.force_train = false;
-                self.rc.retrain_now();
+                rc.cfg.train_dd_all = dd;
             }
-            self.rc.cfg.train_dd_all = dd;
-        }
-        // extra training passes over the buffered tracks: each pass decodes more blocks
-        // cleanly with the improved channel, giving more (and better) training data
-        for _ in 0..2 {
-            self.rc.force_train = true;
-            let mut blocks = Vec::new();
-            for (_, _, samples) in pend.iter() {
-                blocks.clear();
-                self.rc.read_track(samples, &mut blocks);
+            // extra training passes over the buffered tracks: each pass decodes more blocks
+            // cleanly with the improved channel, giving more (and better) training data
+            for _ in 0..2 {
+                rc.force_train = true;
+                let mut blocks = Vec::new();
+                for samples in mine.iter() {
+                    blocks.clear();
+                    rc.read_track(samples, &mut blocks);
+                }
+                rc.force_train = false;
+                rc.retrain_now();
             }
-            self.rc.force_train = false;
-            self.rc.retrain_now();
         }
         for (idx, sp, samples) in pend {
             let mut blocks = Vec::new();
-            let report = self.rc.read_track(&samples, &mut blocks);
+            let report = self.rcs[(idx & 1) as usize].read_track(&samples, &mut blocks);
             let o = finish_track(&self.cfg.ecc, idx, sp, report, blocks);
             self.reorder.insert(idx, o);
         }

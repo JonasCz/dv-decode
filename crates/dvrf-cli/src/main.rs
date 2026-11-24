@@ -98,6 +98,44 @@ struct Totals {
     tm: [u64; 4],
 }
 
+/// Append per-block waveform records (analysis dump, env DVRF_DUMP=file).
+fn dump_track(w: &mut impl std::io::Write, o: &TrackOutput) {
+    for b in o.blocks.iter() {
+        let Some(wv) = b.wave.as_ref() else { continue };
+        let kind = match b.kind {
+            SectorKind::Audio => 0u8,
+            SectorKind::Video => 1,
+            SectorKind::Subcode => 2,
+            SectorKind::Iti => 3,
+        };
+        let good = match b.kind {
+            SectorKind::Video if (19..=167).contains(&b.syb) => o.track.video.status[(b.syb - 19) as usize].good(),
+            SectorKind::Audio if (2..=15).contains(&b.syb) => o.track.audio.status[(b.syb - 2) as usize].good(),
+            _ => b.inner_clean,
+        };
+        let mut h = Vec::new();
+        h.extend_from_slice(&0xB10Cu32.to_le_bytes());
+        h.extend_from_slice(&o.index.to_le_bytes());
+        h.extend_from_slice(&o.track.abs_track.map(|v| v as i64).unwrap_or(-1).to_le_bytes());
+        h.extend_from_slice(&[kind, b.syb, b.inner_clean as u8, good as u8]);
+        h.extend_from_slice(&b.pos.to_le_bytes());
+        h.extend_from_slice(&wv.r.to_le_bytes());
+        h.extend_from_slice(&wv.k0.to_le_bytes());
+        h.extend_from_slice(&(wv.y.len() as u32).to_le_bytes());
+        h.extend_from_slice(&wv.a0.to_le_bytes());
+        h.extend_from_slice(&(wv.a.len() as u32).to_le_bytes());
+        h.extend_from_slice(&(wv.target.len() as u32).to_le_bytes());
+        for v in wv.y.iter() {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h.extend_from_slice(&wv.a);
+        for v in wv.target.iter() {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&h).unwrap();
+    }
+}
+
 fn account(t: &mut Totals, o: &TrackOutput, a: &Args) {
     t.tracks += 1;
     let mut fails = 0;
@@ -171,13 +209,14 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     if let Some(p) = &a.eq_init {
         let txt = std::fs::read_to_string(p).expect("read --eq-init");
         let d = dvrf_core::phy::eq::EqDesign::from_text(&txt).expect("parse --eq-init");
-        dec.read_channel_mut().load_design(d);
+        dec.for_each_read_channel(|rc| rc.load_design(d.clone()));
     }
     let mut src = RawFileSource::open(&a.input, a.fmt).expect("open input");
     src.seek_sample((a.skip_s * a.fs) as u64).unwrap();
     let mut chunk = vec![0f32; 1 << 20];
     let mut outs = Vec::new();
     let mut t = Totals::default();
+    let mut dump = std::env::var("DVRF_DUMP").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("create dump")));
     let mut asm = dvrf_core::assemble::TapeAssembler::new(a.system, dvrf_core::track::DecodeOptions::default());
     let mut writer = dv_out.as_ref().map(|p| dvrf_io::dv::DvWriter::create(p).expect("create output"));
     let mut frame_buf = vec![0u8; dvrf_core::dif::frame_bytes(a.system)];
@@ -229,6 +268,9 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
         for o in outs.drain(..) {
             let te = Instant::now();
             account(&mut t, &o, a);
+            if let Some(w) = dump.as_mut() {
+                dump_track(w, &o);
+            }
             let mut fr = Vec::new();
             asm.push_pass(o.blocks, &o.track, &mut fr);
             for f in fr {
@@ -288,7 +330,9 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
         pf[3] / nt / 1000
     );
     println!("front end: read+convert {:.0} ms, hpf {} ms, segment {} ms, dispatch/inline {} ms", t_read as f64 / 1e6, dec.prof[0] / 1_000_000, dec.prof[1] / 1_000_000, dec.prof[2] / 1_000_000);
-    println!("target {:?} | blocks trained after correction: {}", dec.read_channel().design().target, dec.read_channel().corrected_trained);
+    for (h, rc) in dec.read_channels().iter().enumerate() {
+        println!("head {h} target {:?} | blocks trained after correction: {}", rc.design().target, rc.corrected_trained);
+    }
     if let Some(p) = &a.eq_save {
         std::fs::write(p, dec.read_channel().design().to_text()).expect("write --eq-save");
     }

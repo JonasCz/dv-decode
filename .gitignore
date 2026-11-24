@@ -5,3 +5,4 @@
 *.mkv
 /out/
 /scratch/
+*.stackdump
