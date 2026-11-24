@@ -9,14 +9,16 @@
 //! is meaningful and callers must keep values `< 16`.
 //!
 //! Performance notes: [`RsCode::is_valid`] divides by `g(x)` with a single
-//! table lookup per input byte (the remainder register is a top-aligned `u128`);
+//! table lookup per input byte (the remainder register is a top-aligned `u128`
+//! for up to 16 parity symbols, a pair of `u128` for 17..=32 such as the HDV
+//! outer code RS(139,121));
 //! [`RsCode::syndromes`] uses Horner with per-root multiplication tables and is
 //! unrolled for the DV parity sizes.
 
 use super::gf::{GF16, GF256, Gf};
 
 /// Largest supported number of parity symbols.
-pub const MAX_PARITY: usize = 11;
+pub const MAX_PARITY: usize = 18;
 const POLY_LEN: usize = MAX_PARITY + 1;
 
 /// Reasons a decode can fail.
@@ -61,8 +63,11 @@ pub struct RsCode {
     gf: &'static Gf,
     /// `alpha^j * x` per root j.
     syn: [[u8; 256]; MAX_PARITY],
-    /// `x * (g(x) - x^r)` packed top-aligned in a u128, highest coefficient first.
+    /// `x * (g(x) - x^r)` packed top-aligned in a u128, highest coefficient first
+    /// (coefficients 0..16).
     lfsr: [u128; 256],
+    /// Coefficients 16.. of the same polynomial (only used when `n - k > 16`).
+    lfsr_lo: [u128; 256],
 }
 
 /// Inner code RS(85,77), 8 parity bytes.
@@ -73,9 +78,13 @@ pub static DV_VIDEO_OUTER: RsCode = RsCode::new(149, 138, &GF256);
 pub static DV_AUDIO_OUTER: RsCode = RsCode::new(14, 9, &GF256);
 /// Subcode code RS(14,10) over GF(16), 4 parity nibbles.
 pub static DV_SUBCODE: RsCode = RsCode::new(14, 10, &GF16);
+/// HDV (IEC 61834-11, HD2) inner code RS(109,99), 10 parity bytes.
+pub static HDV_INNER: RsCode = RsCode::new(109, 99, &GF256);
+/// HDV (IEC 61834-11, HD2) outer code RS(139,121), 18 parity bytes.
+pub static HDV_OUTER: RsCode = RsCode::new(139, 121, &GF256);
 
 impl RsCode {
-    /// Build a code at compile time. `n - k` must be in `1..=11` and `n <= gf.order()`.
+    /// Build a code at compile time. `n - k` must be in `1..=18` and `n <= gf.order()`.
     pub const fn new(n: usize, k: usize, gf: &'static Gf) -> RsCode {
         let r = n - k;
         assert!(r >= 1 && r <= MAX_PARITY && n <= gf.order() && k >= 1);
@@ -107,20 +116,27 @@ impl RsCode {
             j += 1;
         }
         let mut lfsr = [0u128; 256];
+        let mut lfsr_lo = [0u128; 256];
         let mut fb = 0;
         while fb < 256 {
             let mut v: u128 = 0;
+            let mut w: u128 = 0;
             let mut c = 0;
             while c < r {
                 // coefficient x^(r-1-c) sits c bytes below the top
                 let coef = gf.mul(fb as u8, g[r - 1 - c]);
-                v |= (coef as u128) << (120 - 8 * c);
+                if c < 16 {
+                    v |= (coef as u128) << (120 - 8 * c);
+                } else {
+                    w |= (coef as u128) << (120 - 8 * (c - 16));
+                }
                 c += 1;
             }
             lfsr[fb] = v;
+            lfsr_lo[fb] = w;
             fb += 1;
         }
-        RsCode { n, k, gf, syn, lfsr }
+        RsCode { n, k, gf, syn, lfsr, lfsr_lo }
     }
 
     /// Inner RS(85,77).
@@ -139,6 +155,14 @@ impl RsCode {
     pub fn dv_subcode() -> &'static RsCode {
         &DV_SUBCODE
     }
+    /// HDV inner RS(109,99).
+    pub fn hdv_inner() -> &'static RsCode {
+        &HDV_INNER
+    }
+    /// HDV outer RS(139,121).
+    pub fn hdv_outer() -> &'static RsCode {
+        &HDV_OUTER
+    }
 
     /// Codeword length.
     pub const fn n(&self) -> usize {
@@ -153,15 +177,28 @@ impl RsCode {
         self.n - self.k
     }
 
+    /// Remainder register, `[hi, lo]`; `lo` is only used when `n - k > 16`.
     #[inline(always)]
-    fn rem_state(&self, data: &[u8]) -> u128 {
+    fn rem_state(&self, data: &[u8]) -> [u128; 2] {
         let top = 120;
-        let mut st: u128 = 0;
-        for &c in data {
-            let fb = ((st >> top) as u8) ^ c;
-            st = (st << 8) ^ self.lfsr[fb as usize];
+        if self.parity() <= 16 {
+            let mut st: u128 = 0;
+            for &c in data {
+                let fb = ((st >> top) as u8) ^ c;
+                st = (st << 8) ^ self.lfsr[fb as usize];
+            }
+            [st, 0]
+        } else {
+            let (mut hi, mut lo) = (0u128, 0u128);
+            for &c in data {
+                let fb = ((hi >> top) as u8) ^ c;
+                hi = (hi << 8) | (lo >> top);
+                lo <<= 8;
+                hi ^= self.lfsr[fb as usize];
+                lo ^= self.lfsr_lo[fb as usize];
+            }
+            [hi, lo]
         }
-        st
     }
 
     /// Systematic encode: `data.len() == k`, `parity.len() == n - k`.
@@ -170,7 +207,7 @@ impl RsCode {
         assert_eq!(parity.len(), self.parity());
         let st = self.rem_state(data);
         for (i, p) in parity.iter_mut().enumerate() {
-            *p = (st >> (120 - 8 * i)) as u8;
+            *p = if i < 16 { (st[0] >> (120 - 8 * i)) as u8 } else { (st[1] >> (120 - 8 * (i - 16))) as u8 };
         }
     }
 
@@ -178,7 +215,7 @@ impl RsCode {
     #[inline]
     pub fn is_valid(&self, cw: &[u8]) -> bool {
         debug_assert_eq!(cw.len(), self.n);
-        self.rem_state(cw) == 0
+        self.rem_state(cw) == [0, 0]
     }
 
     #[inline(always)]
@@ -202,7 +239,9 @@ impl RsCode {
             4 => self.syn_fixed::<4>(cw, out),
             5 => self.syn_fixed::<5>(cw, out),
             8 => self.syn_fixed::<8>(cw, out),
+            10 => self.syn_fixed::<10>(cw, out),
             11 => self.syn_fixed::<11>(cw, out),
+            18 => self.syn_fixed::<18>(cw, out),
             _ => {
                 out[..r].fill(0);
                 for &c in cw {
@@ -463,13 +502,60 @@ mod tests {
         }
     }
 
-    fn codes() -> [(&'static str, &'static RsCode); 4] {
+    fn codes() -> [(&'static str, &'static RsCode); 6] {
         [
             ("inner", RsCode::dv_inner()),
             ("video", RsCode::dv_video_outer()),
             ("audio", RsCode::dv_audio_outer()),
             ("subcode", RsCode::dv_subcode()),
+            ("hdv-inner", RsCode::hdv_inner()),
+            ("hdv-outer", RsCode::hdv_outer()),
         ]
+    }
+
+    #[test]
+    fn hdv_outer_max_erasures_and_errors() {
+        let c = RsCode::hdv_outer();
+        assert_eq!((c.n(), c.k(), c.parity()), (139, 121, 18));
+        let mut rng = Rng(0x4844_5632);
+        for iter in 0..400 {
+            let orig = random_cw(&mut rng, c);
+            // exactly 18 erasures, or 9 errors, or 6 errors + 6 erasures
+            let (e, f) = match iter % 3 {
+                0 => (0, 18),
+                1 => (9, 0),
+                _ => (6, 6),
+            };
+            let pos = rng.distinct(c.n(), e + f);
+            let mut cw = orig.clone();
+            for &p in &pos {
+                corrupt(&mut rng, c, &mut cw[p]);
+            }
+            let info = c.decode(&mut cw, &pos[..f]).expect("within capability");
+            assert_eq!(cw, orig);
+            assert_eq!((info.errors, info.erasures), (e, f));
+        }
+        // 19 erasures are rejected.
+        let mut cw = random_cw(&mut rng, c);
+        let era: Vec<usize> = (0..19).collect();
+        assert_eq!(c.decode(&mut cw, &era), Err(RsError::TooManyErasures));
+    }
+
+    #[test]
+    fn hdv_inner_corrects_five_errors() {
+        let c = RsCode::hdv_inner();
+        assert_eq!((c.n(), c.k(), c.parity()), (109, 99, 10));
+        let mut rng = Rng(0x1109);
+        for _ in 0..300 {
+            let orig = random_cw(&mut rng, c);
+            let pos = rng.distinct(109, 5);
+            let mut cw = orig.clone();
+            for &p in &pos {
+                corrupt(&mut rng, c, &mut cw[p]);
+            }
+            c.decode(&mut cw, &[]).expect("5 errors correctable");
+            assert_eq!(cw, orig);
+        }
     }
 
     fn random_cw(rng: &mut Rng, c: &RsCode) -> Vec<u8> {
@@ -493,7 +579,7 @@ mod tests {
         for (name, c) in codes() {
             for _ in 0..200 {
                 let cw = random_cw(&mut rng, c);
-                let mut s = [0u8; 11];
+                let mut s = [0u8; MAX_PARITY];
                 assert!(c.syndromes(&cw, &mut s), "{name}");
                 assert!(c.is_valid(&cw), "{name}");
                 assert!(s.iter().all(|&x| x == 0));
@@ -511,7 +597,7 @@ mod tests {
                 for p in rng.distinct(c.n(), ne) {
                     corrupt(&mut rng, c, &mut cw[p]);
                 }
-                let mut s = [0u8; 11];
+                let mut s = [0u8; MAX_PARITY];
                 assert_eq!(c.syndromes(&cw, &mut s), c.is_valid(&cw), "{name}");
             }
         }
@@ -523,7 +609,7 @@ mod tests {
         let c = RsCode::dv_inner();
         let mut cw = [0u8; 85];
         cw[84] = 0x55;
-        let mut s = [0u8; 11];
+        let mut s = [0u8; MAX_PARITY];
         assert!(!c.syndromes(&cw, &mut s));
         assert!(s[..8].iter().all(|&x| x == 0x55));
         // At position 83 (x^1): S_j = v * alpha^j.
@@ -720,7 +806,7 @@ mod tests {
         // 64 codewords (≈5 KB, fits L1) repeated.
         let cws: Vec<Vec<u8>> = (0..64).map(|_| random_cw(&mut rng, c)).collect();
         let reps = 400_000usize / 64 * 10;
-        let mut s = [0u8; 11];
+        let mut s = [0u8; MAX_PARITY];
         for (label, which) in [("syndromes()", 0), ("is_valid()", 1)] {
             let t0 = Instant::now();
             let mut clean = 0usize;

@@ -7,6 +7,7 @@ pub mod detect;
 pub mod dif;
 pub mod ecc;
 pub mod format;
+pub mod hdv;
 pub mod phy;
 pub mod pipeline;
 pub mod track;
