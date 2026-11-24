@@ -1,10 +1,15 @@
+use std::cell::{Cell, RefCell};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use dvrf_core::format::{DvSd, Hdv2, SectorKind, System};
 use dvrf_core::detect::DetectedFormat;
 use dvrf_core::pipeline::{Decoder, DecoderConfig, TrackOutput};
+use dvrf_core::hdv::{EccStats, TsMuxConfig};
 use dvrf_core::track::RowStatus;
+use dvrf_core::track::hd2::Hd2Track;
 use dvrf_io::source::{RawFileSource, SampleFormat};
 
 struct Args {
@@ -30,7 +35,7 @@ struct Args {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: dvrf analyze|decode <input> [-o out.dv] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--hdv|--hdv50] [--hysteresis N] [--tracks N] [--skip SEC] [--eq-init F] [--eq-save F] [-j THREADS] [-v]");
+    eprintln!("usage: dvrf analyze|decode <input> [-o base] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--hdv|--hdv50] [--hysteresis N] [--tracks N] [--skip SEC] [--eq-init F] [--eq-save F] [-j THREADS] [-v]");
     std::process::exit(2)
 }
 
@@ -96,8 +101,9 @@ fn main() {
     match cmd.as_str() {
         "analyze" => analyze(&args, None),
         "decode" => {
-            let out = args.output.clone().unwrap_or_else(|| args.input.with_extension("dv"));
-            analyze(&args, Some(out))
+            // `-o` may carry an extension; the base gets `_NNNN.<ext>` appended per segment.
+            let base = args.output.clone().unwrap_or_else(|| args.input.clone()).with_extension("");
+            analyze(&args, Some(OutPlan { base, next: Rc::new(Cell::new(0)) }))
         }
         _ => usage(),
     }
@@ -335,17 +341,25 @@ fn print_hd2_totals(t: &Hd2Totals) {
 /// Per-segment SD output: assembler + optional .dv writer.
 struct SdOut {
     asm: dvrf_core::assemble::TapeAssembler,
-    writer: Option<dvrf_io::dv::DvWriter>,
-    path: Option<PathBuf>,
+    writer: Option<dvrf_io::dv::DvWriter<LazyFile>>,
+    path: Option<Rc<RefCell<Option<PathBuf>>>>,
+    seg: u32,
     system: System,
     frame_buf: Vec<u8>,
     frame_bad: [usize; 4], // frames, frames with any bad block, bad video blocks, missing tracks
 }
 
 impl SdOut {
-    fn new(system: System, path: Option<PathBuf>) -> Self {
-        let writer = path.as_ref().map(|p| dvrf_io::dv::DvWriter::create(p).expect("create output"));
+    fn new(system: System, plan: Option<&OutPlan>, seg: u32) -> Self {
+        let (writer, path) = match plan {
+            Some(_) => {
+                let (lf, path) = LazyFile::new(plan, "dv");
+                (Some(dvrf_io::dv::DvWriter::new(lf)), Some(path))
+            }
+            None => (None, None),
+        };
         SdOut {
+            seg,
             asm: dvrf_core::assemble::TapeAssembler::new(system, dvrf_core::track::DecodeOptions::default()),
             writer,
             path,
@@ -393,27 +407,268 @@ impl SdOut {
         }
         if let Some(w) = self.writer.take() {
             w.finish().expect("flush");
-            println!(
-                "wrote {} frames to {} ({} with errors, {} bad video blocks, {} missing tracks, {} passes placed by prediction)",
-                self.frame_bad[0],
-                self.path.as_ref().unwrap().display(),
-                self.frame_bad[1],
-                self.frame_bad[2],
-                self.frame_bad[3],
-                self.asm.predicted_passes
-            );
+            match self.path.as_ref().and_then(|p| p.borrow().clone()) {
+                Some(p) => println!(
+                    "wrote {} frames to {} ({} with errors, {} bad video blocks, {} missing tracks, {} passes placed by prediction)",
+                    self.frame_bad[0],
+                    p.display(),
+                    self.frame_bad[1],
+                    self.frame_bad[2],
+                    self.frame_bad[3],
+                    self.asm.predicted_passes
+                ),
+                None => println!("segment {}: no DV frames produced, nothing written", self.seg),
+            }
         }
     }
 }
 
-/// Output path of segment `seg`: the given path for segment 0, `<stem>_NNNN.<ext>` after.
-fn segment_path(base: &std::path::Path, seg: u32) -> PathBuf {
-    if seg == 0 {
-        return base.to_path_buf();
+/// Output naming: `<base>_NNNN.<ext>`, numbered in the order files are actually written.
+#[derive(Clone)]
+struct OutPlan {
+    base: PathBuf,
+    next: Rc<Cell<u32>>,
+}
+
+/// File that is only created (and numbered) when the first byte is written.
+struct LazyFile {
+    plan: Option<OutPlan>,
+    ext: &'static str,
+    file: Option<BufWriter<std::fs::File>>,
+    path: Rc<RefCell<Option<PathBuf>>>,
+}
+
+impl LazyFile {
+    fn new(plan: Option<&OutPlan>, ext: &'static str) -> (Self, Rc<RefCell<Option<PathBuf>>>) {
+        let path = Rc::new(RefCell::new(None));
+        (LazyFile { plan: plan.cloned(), ext, file: None, path: path.clone() }, path)
     }
-    let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = base.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
-    base.with_file_name(format!("{stem}_{seg:04}{ext}"))
+}
+
+impl Write for LazyFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(plan) = &self.plan {
+            if self.file.is_none() {
+                let n = plan.next.get() + 1;
+                plan.next.set(n);
+                let mut name = plan.base.clone().into_os_string();
+                name.push(format!("_{n:04}.{}", self.ext));
+                let p = PathBuf::from(name);
+                self.file = Some(BufWriter::with_capacity(1 << 20, std::fs::File::create(&p)?));
+                *self.path.borrow_mut() = Some(p);
+            }
+            self.file.as_mut().unwrap().write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self.file.as_mut() {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// HD2 payload sink of one segment: tracks -> ECC units -> demux -> .m2t.
+struct Hd2Out {
+    writer: dvrf_io::ts::M2tWriter<LazyFile>,
+    path: Rc<RefCell<Option<PathBuf>>>,
+    reported: Option<System>,
+}
+
+fn hd2_in(h: &Hd2Track) -> dvrf_core::hdv::Hd2TrackIn {
+    dvrf_core::hdv::Hd2TrackIn {
+        rows: h.rows.clone(),
+        good: h.status.iter().map(|s| s.good()).collect(),
+        trp: h.trp,
+        second_of_pair: h.abst.map(|a| a & 1 == 1),
+        abst: h.abst,
+        owp: h.owp,
+    }
+}
+
+impl Hd2Out {
+    fn new(fmt: DetectedFormat, plan: Option<&OutPlan>) -> Self {
+        let cfg = if fmt == DetectedFormat::Hdv2_1080i50 { TsMuxConfig::hd2_1080i50() } else { TsMuxConfig::hd2_1080i60() };
+        let (lf, path) = LazyFile::new(plan, "m2t");
+        Hd2Out { writer: dvrf_io::ts::M2tWriter::new(lf, cfg), path, reported: None }
+    }
+
+    /// Feed a track; returns a newly seen frame-rate family to report to the decoder.
+    fn push(&mut self, h: &Hd2Track) -> Option<System> {
+        if h.good_rows() == 0 {
+            return None;
+        }
+        self.writer.push_track(hd2_in(h)).expect("write m2t");
+        let r = self.writer.pipeline().rate_system()?;
+        (self.reported != Some(r)).then(|| {
+            self.reported = Some(r);
+            r
+        })
+    }
+
+    fn finish(self, seg: u32, agg: &mut Hd2Agg) {
+        let path = self.path.clone();
+        let pipe = self.writer.finish().expect("flush m2t");
+        let st = &pipe.demux.stats;
+        let ms = &pipe.mux.stats;
+        match path.borrow().as_ref() {
+            Some(p) => println!(
+                "wrote {} ({} TS packets: {} video PES, {} audio PES, {} AUX | demux: damaged V {} A {} AUX {}, CC jumps {}, orphan SBs {}, DCF {} | mux: dropped {} PCR {} anchors {} max timing err {:.2} ms)",
+                p.display(),
+                ms.packets,
+                ms.video_pes,
+                ms.audio_pes,
+                ms.aux_a_pes + ms.aux_v_pes,
+                st.damaged_v,
+                st.damaged_a,
+                st.damaged_aux,
+                st.cc_jumps,
+                st.orphan_sbs,
+                st.discontinuities,
+                ms.dropped_damaged,
+                ms.pcr_packets,
+                ms.anchors,
+                ms.max_timing_err_90k as f64 / 90.0
+            ),
+            None => println!("segment {seg}: HD2 produced no data, nothing written"),
+        }
+        agg.add_pipeline(&pipe);
+    }
+}
+
+/// Outer-decode statistics summed over all ECC units of the run.
+#[derive(Default)]
+struct Hd2Agg {
+    units: usize,
+    complete: usize,
+    full_clean: usize,
+    st: EccStats,
+    tracks_missing: usize,
+    cw_total: u64,
+    cc_jumps: u64,
+    pes_v: u64,
+    pes_a: u64,
+    damaged: u64,
+    sbs: u64,
+    sbs_invalid: u64,
+}
+
+impl Hd2Agg {
+    fn add_pipeline(&mut self, p: &dvrf_core::hdv::Hd2Pipeline) {
+        for u in &p.units {
+            self.units += 1;
+            let present = u.tracks_present.count_ones() as usize;
+            self.tracks_missing += 16 - present;
+            if present == 16 {
+                self.complete += 1;
+            }
+            if u.rows_bad_in == 0 {
+                self.full_clean += 1;
+            }
+            self.cw_total += 1536;
+            self.st.rows_bad_in += u.rows_bad_in;
+            self.st.rows_recovered += u.rows_recovered;
+            self.st.rows_lost += u.rows_lost;
+            self.st.cw_clean += u.cw_clean;
+            self.st.cw_corrected += u.cw_corrected;
+            self.st.cw_failed += u.cw_failed;
+            self.st.good_row_bytes_changed += u.good_row_bytes_changed;
+        }
+        let d = &p.demux.stats;
+        self.cc_jumps += d.cc_jumps;
+        self.pes_v += d.pes_v;
+        self.pes_a += d.pes_a;
+        self.damaged += d.damaged_v + d.damaged_a + d.damaged_aux;
+        self.sbs += d.sbs;
+        self.sbs_invalid += d.sbs_invalid;
+    }
+
+    fn print(&self) {
+        if self.units == 0 {
+            return;
+        }
+        println!(
+            "HD2 outer decode: ECC units {} (16/16 tracks present {}, no bad input rows {}), missing tracks {} | rows bad in {}, recovered {}, LOST {} | codewords {}: clean {}, corrected {}, FAILED {} | bytes changed in good rows {} (must be 0 on clean data)",
+            self.units,
+            self.complete,
+            self.full_clean,
+            self.tracks_missing,
+            self.st.rows_bad_in,
+            self.st.rows_recovered,
+            self.st.rows_lost,
+            self.cw_total,
+            self.st.cw_clean,
+            self.st.cw_corrected,
+            self.st.cw_failed,
+            self.st.good_row_bytes_changed
+        );
+        println!(
+            "HD2 demux: PES-V {} PES-A {} damaged {} | CC jumps {} | SBs {} invalid {}",
+            self.pes_v, self.pes_a, self.damaged, self.cc_jumps, self.sbs, self.sbs_invalid
+        );
+    }
+}
+
+/// First / last decoded time code, record date and record time from the subcode packs.
+#[derive(Default)]
+struct TcInfo {
+    first_tc: Option<(u64, String)>,
+    last_tc: Option<(u64, String)>,
+    date: Option<(u64, String)>,
+    time: Option<(u64, String)>,
+}
+
+fn bcd(v: u8) -> u32 {
+    (v >> 4) as u32 * 10 + (v & 15) as u32
+}
+
+impl TcInfo {
+    fn scan(&mut self, idx: u64, sub: &[Option<[u8; 7]>; 12]) {
+        for p in sub.iter().flatten() {
+            let d = &p[2..7]; // PC0..PC4
+            match d[0] {
+                0x13 if d[1] != 0xFF && d[2] != 0xFF => {
+                    let s = format!(
+                        "{:02}:{:02}:{:02}{}{:02}",
+                        bcd(d[4] & 0x3F),
+                        bcd(d[3] & 0x7F),
+                        bcd(d[2] & 0x7F),
+                        if d[1] & 0x40 != 0 { ';' } else { ':' },
+                        bcd(d[1] & 0x3F)
+                    );
+                    if self.first_tc.is_none() {
+                        self.first_tc = Some((idx, s.clone()));
+                    }
+                    self.last_tc = Some((idx, s));
+                }
+                0x62 if self.date.is_none() && d[2] != 0xFF => {
+                    // PC2 day, PC3 week/month, PC4 year (BCD)
+                    let yy = bcd(d[4]);
+                    let y = if yy < 70 { 2000 + yy } else { 1900 + yy };
+                    self.date = Some((idx, format!("{y:04}-{:02}-{:02}", bcd(d[3] & 0x1F), bcd(d[2] & 0x3F))));
+                }
+                0x63 if self.time.is_none() && d[2] != 0xFF => {
+                    self.time = Some((idx, format!("{:02}:{:02}:{:02}", bcd(d[4] & 0x3F), bcd(d[3] & 0x7F), bcd(d[2] & 0x7F))));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn print(&self) {
+        let f = |o: &Option<(u64, String)>| o.as_ref().map(|(i, s)| format!("{s} (track {i})")).unwrap_or("none".into());
+        println!(
+            "subcode: first time code {} | last {} | rec date {} | rec time {}",
+            f(&self.first_tc),
+            f(&self.last_tc),
+            f(&self.date),
+            f(&self.time)
+        );
+    }
 }
 
 struct SegInfo {
@@ -427,11 +682,40 @@ struct SegInfo {
     junk: usize,
 }
 
-fn analyze(a: &Args, dv_out: Option<PathBuf>) {
-    if a.hdv.is_some() && dv_out.is_some() {
-        eprintln!("decode output (.m2t) is not implemented for HDV yet; use `analyze --hdv`");
-        std::process::exit(2);
+/// Output of the segment currently being decoded.
+enum SegOut {
+    /// Unknown format or no payload decoder (HD1): tracks are dropped.
+    Skip,
+    Sd(SdOut),
+    Hd2(Hd2Out),
+}
+
+impl SegOut {
+    /// Hook: a new output segment starts with track `o` (format change; later also timecode
+    /// scene splits). The previous segment must have been finished by the caller.
+    fn start(o: &TrackOutput, plan: Option<&OutPlan>, a: &Args) -> SegOut {
+        let fmt = o.active_format;
+        match fmt.kind() {
+            Some(dvrf_core::detect::Kind::Sd) => SegOut::Sd(SdOut::new(fmt.sd_system().unwrap_or(a.system), plan, o.segment)),
+            Some(dvrf_core::detect::Kind::Hd2) => SegOut::Hd2(Hd2Out::new(fmt, plan)),
+            Some(dvrf_core::detect::Kind::Hd1) => {
+                eprintln!("warning: segment {} is {}: no payload decoder yet, skipping (nothing written)", o.segment, fmt.name());
+                SegOut::Skip
+            }
+            None => SegOut::Skip,
+        }
     }
+
+    fn finish(self, seg: u32, agg: &mut Hd2Agg) {
+        match self {
+            SegOut::Skip => {}
+            SegOut::Sd(s) => s.finish(),
+            SegOut::Hd2(h) => h.finish(seg, agg),
+        }
+    }
+}
+
+fn analyze(a: &Args, plan: Option<OutPlan>) {
     let mut cfg = if a.force {
         let fmt: std::sync::Arc<dyn dvrf_core::format::TrackFormat> = match a.hdv {
             Some(system) => std::sync::Arc::new(Hdv2 { system }),
@@ -458,7 +742,9 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     let mut t = Totals::default();
     let mut t2 = Hd2Totals::default();
     let mut dump = std::env::var("DVRF_DUMP").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("create dump")));
-    let mut sdout: Option<SdOut> = None;
+    let mut cur: Option<(u32, SegOut)> = None;
+    let mut agg = Hd2Agg::default();
+    let mut tcs = TcInfo::default();
     let mut segs: Vec<SegInfo> = Vec::new();
     let t0 = Instant::now();
     let mut samples = 0u64;
@@ -513,18 +799,24 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
             if let Some(w) = dump.as_mut() {
                 dump_track(w, &o);
             }
-            if o.hd2.is_none() {
-                let system = o.active_format.sd_system().unwrap_or(a.system);
-                if o.format_change.is_some() || sdout.is_none() {
-                    if let Some(prev) = sdout.take() {
-                        prev.finish();
-                    }
-                    sdout = Some(SdOut::new(system, dv_out.as_ref().map(|p| segment_path(p, o.segment))));
+            if o.format_change.is_some() || cur.is_none() {
+                if let Some((seg, prev)) = cur.take() {
+                    prev.finish(seg, &mut agg);
                 }
-                sdout.as_mut().unwrap().push(o);
-            } else if o.format_change.is_some() {
-                if let Some(prev) = sdout.take() {
-                    prev.finish();
+                cur = Some((o.segment, SegOut::start(&o, plan.as_ref(), a)));
+            }
+            if o.detected_format != DetectedFormat::Unknown {
+                tcs.scan(o.index, o.hd2.as_ref().map(|h| &h.subcode).unwrap_or(&o.track.subcode));
+            }
+            match &mut cur.as_mut().unwrap().1 {
+                SegOut::Skip => {}
+                SegOut::Sd(s) => s.push(o),
+                SegOut::Hd2(h) => {
+                    if let Some(hd) = o.hd2.as_ref() {
+                        if let Some(r) = h.push(hd) {
+                            dec.report_hd2_rate(r);
+                        }
+                    }
                 }
             }
             t.tm[3] += te.elapsed().as_micros() as u64;
@@ -536,8 +828,8 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
             break;
         }
     }
-    if let Some(s) = sdout.take() {
-        s.finish();
+    if let Some((seg, s)) = cur.take() {
+        s.finish(seg, &mut agg);
     }
     let el = t0.elapsed().as_secs_f64();
     let sig = samples as f64 / a.fs;
@@ -557,7 +849,9 @@ fn analyze(a: &Args, dv_out: Option<PathBuf>) {
     }
     if t2.tracks > 0 {
         print_hd2_totals(&t2);
+        agg.print();
     }
+    tcs.print();
     if t2.tracks > 0 && t.tracks == 0 {
         println!("time {:.2}s for {:.2}s of signal ({:.2}x realtime)", el, sig, sig / el);
         for (h, rc) in dec.read_channels().iter().enumerate() {

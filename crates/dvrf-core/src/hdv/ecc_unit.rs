@@ -83,6 +83,8 @@ pub struct EccStats {
     pub rows_recovered: u32,
     /// Data rows still invalid after the outer decode.
     pub rows_lost: u32,
+    /// Codewords with no erasure and an all-zero syndrome (no correction needed).
+    pub cw_clean: u32,
     /// Codewords that needed (and got) correction.
     pub cw_corrected: u32,
     /// Codewords that could not be corrected.
@@ -159,6 +161,7 @@ pub fn decode_unit(tracks: &[Option<Hd2TrackIn>; TRACKS_PER_UNIT], abs_track: Op
             }
         }
         if ne == 0 && code.is_valid(&cw) {
+            stats.cw_clean += 1;
             continue;
         }
         let orig = cw;

@@ -182,3 +182,19 @@ Hdv2_1080i60/50 / Unknown.
   (`hd1_packet_count`), pending ITI/TIA (AP2) decoding. HD2 rate: assumed 60 until the payload
   layer calls `Decoder::report_hd2_rate`.
 * Untested on real tape: 525 evidence, HD1, HD2/50 (synthetic unit tests only).
+
+## Output files and HDV validation on real tape (2026-11-24)
+
+`dvrf decode <in> [-o base]` writes one file per output segment: `<base>_0001.<ext>`, `_0002`, ...
+(`-o` extension is stripped, default base = input without extension). Files are created lazily
+on the first byte, so Unknown/junk segments and segments without data consume no number. DV SD ->
+`.dv`, HDV HD2 -> `.m2t`, HD1 -> warning, skipped. `SegOut::start` in the CLI is the single hook
+for starting a new output segment (format change today; timecode scene splits later). The HD2 path
+feeds `Hd2TrackIn` to `M2tWriter` and reports the MPEG `frame_rate_code` (or AUX sfr) back through
+`Decoder::report_hd2_rate` (`Hd2Pipeline::rate_system`).
+
+Real capture (rfA_2011-12-31 HDV 1080i/59.94, 24.8 s): the outer interleave of docs/hdv-payload.md
+(index read as polynomial power, inner RS over bytes 2..=100) is correct: 386976 codewords with no
+erased row have zero syndromes, erasure decoding of the rest never alters a good row. 463 ECC units,
+461 with all 16 tracks, only the first (partial) unit is lost; 738 video PES -> 724 frames decode
+(the first ~12 precede the first sequence header), 0 TS CC errors, PCR monotonic at 33.3-33.4 ms.

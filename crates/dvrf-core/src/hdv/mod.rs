@@ -10,6 +10,8 @@
 //!
 //! [`Hd2Pipeline`] wires the three stages together. See `docs/hdv-payload.md`.
 
+use crate::format::System;
+
 pub mod demux;
 pub mod ecc_unit;
 pub mod encoder;
@@ -22,6 +24,7 @@ mod tests;
 
 pub use demux::{DemuxStats, Hd2Demux, Hd2Event, PesUnit, StreamKind};
 pub use ecc_unit::{EccStats, EccUnit, EccUnitAssembler, Hd2TrackIn, decode_unit, encode_unit};
+pub use pack::PackInfo;
 pub use encoder::{Hd2Encoder, PackUnit};
 pub use tsmux::{TsMux, TsMuxConfig, TsMuxStats};
 
@@ -33,6 +36,7 @@ pub struct Hd2Pipeline {
     /// Statistics of all ECC units decoded so far.
     pub units: Vec<EccStats>,
     keep_unit_stats: bool,
+    frame_rate_code: Option<u8>,
 }
 
 impl Hd2Pipeline {
@@ -43,6 +47,7 @@ impl Hd2Pipeline {
             mux: TsMux::new(cfg),
             units: Vec::new(),
             keep_unit_stats: true,
+            frame_rate_code: None,
         }
     }
 
@@ -51,12 +56,55 @@ impl Hd2Pipeline {
         self.keep_unit_stats = keep;
     }
 
+    /// MPEG-2 `frame_rate_code` of the first sequence header seen in a video PES (4 = 29.97,
+    /// 3 = 25, ...), falling back to the AUX video frame pack's frame rate field.
+    pub fn frame_rate_code(&self) -> Option<u8> {
+        self.frame_rate_code
+    }
+
+    /// Frame-rate family of the stream: `Sd525_60` for 29.97/30 Hz, `Sd625_50` for 25 Hz.
+    pub fn rate_system(&self) -> Option<System> {
+        match self.frame_rate_code? {
+            4 | 5 => Some(System::Sd525_60),
+            3 => Some(System::Sd625_50),
+            _ => None,
+        }
+    }
+
+    fn note_rate(&mut self, ev: &Hd2Event) {
+        if self.frame_rate_code.is_some() {
+            return;
+        }
+        let Hd2Event::Pes(u) = ev else { return };
+        match u.kind {
+            StreamKind::PesV => {
+                let es = &u.data[(9 + u.data.get(8).copied().unwrap_or(0) as usize).min(u.data.len())..];
+                let lim = es.len().min(512);
+                if let Some(j) = (0..lim.saturating_sub(8)).find(|&j| es[j..j + 4] == [0, 0, 1, 0xB3]) {
+                    let c = es[j + 7] & 15;
+                    if (1..=8).contains(&c) {
+                        self.frame_rate_code = Some(c);
+                    }
+                }
+            }
+            StreamKind::AuxV => {
+                if let PackInfo::Video(v) = &u.info {
+                    if matches!(v.sfr, 3 | 4 | 5) {
+                        self.frame_rate_code = Some(v.sfr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn run_units(&mut self, units: Vec<EccUnit>) -> Vec<u8> {
         for u in units {
             if self.keep_unit_stats {
                 self.units.push(u.stats);
             }
             for ev in self.demux.push_unit(&u) {
+                self.note_rate(&ev);
                 self.mux.push(&ev);
             }
             self.mux.advance(self.demux.watermark());
@@ -75,6 +123,7 @@ impl Hd2Pipeline {
         let units = self.assembler.flush();
         let mut out = self.run_units(units);
         for ev in self.demux.finish() {
+            self.note_rate(&ev);
             self.mux.push(&ev);
         }
         self.mux.finish();
