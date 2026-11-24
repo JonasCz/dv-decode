@@ -13,7 +13,7 @@ pub fn deframe(a: &[u8], rel_bits: Option<&[f32]>, nbytes: usize, bytes: &mut [u
     let ncw = nbytes / 3;
     debug_assert!(a.len() >= 2 + ncw * 25);
     let d = |k: usize| a[k + 2] ^ a[k]; // d_k = a_k xor a_{k-2}, k relative to sync start
-    let mut relb = [0f32; 90];
+    let mut relb = [0f32; 111];
     let rl = |k: usize| -> f32 {
         match rel_bits {
             // I-NRZI: data bit depends on two NRZ bits

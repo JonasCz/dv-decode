@@ -99,6 +99,24 @@ impl LsTrainer {
         }
     }
 
+    /// Reset all accumulated statistics.
+    pub fn clear(&mut self) {
+        self.r.iter_mut().for_each(|v| *v = 0.0);
+        self.p.iter_mut().for_each(|v| *v = 0.0);
+        self.count = 0;
+    }
+
+    /// Add another trainer's statistics (same dimensions).
+    pub fn merge(&mut self, o: &LsTrainer) {
+        for (a, b) in self.r.iter_mut().zip(o.r.iter()) {
+            *a += *b;
+        }
+        for (a, b) in self.p.iter_mut().zip(o.p.iter()) {
+            *a += *b;
+        }
+        self.count += o.count;
+    }
+
     /// Exponential forgetting of accumulated statistics.
     pub fn decay(&mut self, f: f64) {
         for v in self.r.iter_mut() {

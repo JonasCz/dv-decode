@@ -6,6 +6,7 @@
 //! sector payload interpretation and (for HDV) the payload format. [`TrackFormat`]
 //! captures the parts the read channel and track assembler need.
 
+pub mod hd2;
 pub mod id;
 pub mod randomizer;
 
@@ -38,6 +39,11 @@ pub const SYNC_F: SyncPattern = SyncPattern { bits: 0b0_0011_1111_1111_0001, len
 /// Sync pattern D (subcode sector / APT saving area); E is its complement.
 pub const SYNC_D: SyncPattern = SyncPattern { bits: 0b0_0000_1111_1111_1101, len: 17 };
 
+/// HDV HD2 main-sector sync pattern M0 (IEC 61834-11), as printed in the standard; M1 is its
+/// complement. NRZ-domain hypothesis (same convention as F/G); may be overridden for
+/// experiments with the `DVRF_HDV_SYNC` environment variable (17 binary digits).
+pub const SYNC_M0: SyncPattern = SyncPattern { bits: 0b0_1011_1111_1111_0000, len: 17 };
+
 /// Bits per 25-bit codeword (one extra bit + 3 bytes, or 17-bit sync + 1 byte).
 pub const CODEWORD_BITS: usize = 25;
 
@@ -48,6 +54,8 @@ pub enum SectorKind {
     Audio,
     Video,
     Subcode,
+    /// HDV HD2 main sector (139 data sync blocks of 111 bytes, no pre/post-sync).
+    Main,
 }
 
 /// Layout of one sync-block sector.
@@ -56,7 +64,7 @@ pub struct SectorLayout {
     pub kind: SectorKind,
     /// Sync pattern family (F/G or D/E).
     pub sync: SyncPattern,
-    /// Bytes per data-sync block, including sync and ID (90 or 12).
+    /// Bytes per data-sync block, including sync and ID (90, 111 or 12).
     pub block_bytes: usize,
     /// Number of pre-sync blocks (6 bytes each) preceding the data-sync blocks.
     pub pre_sync: usize,
@@ -188,6 +196,77 @@ impl TrackFormat for DvSd {
     }
 }
 
+/// HDV HD2 (1080i, IEC 61834-11) track format: same channel code and track geometry as DV SD,
+/// but the main sector is 139 back-to-back 111-byte sync blocks (RS(109,99) inner code over
+/// ID + data + parity). `system` selects the frame rate family: `Sd525_60` = 1080i/59.94
+/// (10 tracks per frame), `Sd625_50` = 1080i/50 (12 tracks per frame).
+#[derive(Clone, Copy, Debug)]
+pub struct Hdv2 {
+    pub system: System,
+}
+
+/// Number of data sync blocks in the HD2 main sector.
+pub const HD2_MAIN_BLOCKS: usize = 139;
+/// Bytes per HD2 main sync block (sync 2 + ID 3 + data 96 + inner parity 10).
+pub const HD2_BLOCK_BYTES: usize = 111;
+
+static SECTORS_HD2: [SectorLayout; 2] = [
+    SectorLayout {
+        kind: SectorKind::Main,
+        sync: SYNC_M0,
+        block_bytes: HD2_BLOCK_BYTES,
+        pre_sync: 0,
+        data_blocks: HD2_MAIN_BLOCKS,
+        post_sync: 0,
+        first_syb: 0,
+        nominal_offset_bits: ITI_BITS,
+    },
+    SectorLayout {
+        kind: SectorKind::Subcode,
+        sync: SYNC_D,
+        block_bytes: 12,
+        pre_sync: 0,
+        data_blocks: 12,
+        post_sync: 0,
+        first_syb: 0,
+        // 3600 (ITI) + 128575 (main) + 275 (gap/preamble)
+        nominal_offset_bits: ITI_BITS + 128_575 + 275,
+    },
+];
+
+impl TrackFormat for Hdv2 {
+    fn name(&self) -> &'static str {
+        match self.system {
+            System::Sd525_60 => "HDV HD2 1080i/60",
+            System::Sd625_50 => "HDV HD2 1080i/50",
+        }
+    }
+    fn system(&self) -> System {
+        self.system
+    }
+    fn tracks_per_frame(&self) -> usize {
+        match self.system {
+            System::Sd525_60 => 10,
+            System::Sd625_50 => 12,
+        }
+    }
+    fn track_period_s(&self) -> f64 {
+        match self.system {
+            System::Sd525_60 => 1001.0 / 300_000.0,
+            System::Sd625_50 => 1.0 / 300.0,
+        }
+    }
+    fn track_bits(&self) -> u32 {
+        match self.system {
+            System::Sd525_60 => 134_975,
+            System::Sd625_50 => 134_850,
+        }
+    }
+    fn sectors(&self) -> &'static [SectorLayout] {
+        &SECTORS_HD2
+    }
+}
+
 /// Bytes per pre-/post-sync block.
 pub const PRESYNC_BYTES: usize = 6;
 
@@ -202,6 +281,17 @@ mod tests {
         assert_eq!(SYNC_F.bit(16), 1);
         assert_eq!(SYNC_F.complement().bits, 0b1_1100_0000_0000_1110);
         assert_eq!(SYNC_D.complement().bits, 0b1_1111_0000_0000_0010);
+    }
+
+    #[test]
+    fn hd2_layout() {
+        assert_eq!(SECTORS_HD2[0].block_bits(), 925);
+        assert_eq!(139 * 925, 128_575);
+        assert_eq!(SYNC_M0.bit(1), 1);
+        assert_eq!(SYNC_M0.bit(3), 1);
+        assert_eq!(SYNC_M0.bit(12), 1);
+        assert_eq!(SYNC_M0.bit(13), 0);
+        assert_eq!(SYNC_M0.bit(0), 0);
     }
 
     #[test]

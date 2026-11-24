@@ -16,6 +16,7 @@ use crate::ecc::{self, RsCode};
 use crate::format::SectorKind;
 use crate::phy::reader::{IdStatus, RawSyncBlock};
 
+pub mod hd2;
 pub mod store;
 
 /// Status of a row (sync block) after decoding.
@@ -378,7 +379,7 @@ impl DecodedTrack {
                         }
                     }
                 }
-                SectorKind::Iti => {}
+                SectorKind::Iti | SectorKind::Main => {}
             }
         }
         let vote = |h: &[u16; 16]| {

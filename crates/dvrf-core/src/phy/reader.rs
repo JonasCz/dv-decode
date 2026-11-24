@@ -11,7 +11,7 @@
 //! 5. Inner-RS-clean blocks train the joint equalizer / GPR target (least squares).
 
 use crate::ecc::{self, IdCheck};
-use crate::format::{SYNC_D, SYNC_F, SectorKind, TrackFormat};
+use crate::format::{SYNC_D, SYNC_F, SectorKind, SyncPattern, TrackFormat};
 
 use super::deframe::deframe;
 use super::eq::{EqDesign, LsTrainer};
@@ -70,9 +70,9 @@ pub struct RawSyncBlock {
     pub id: [u8; 3],
     pub id_status: IdStatus,
     pub nbytes: u8,
-    pub bytes: [u8; 90],
+    pub bytes: [u8; 111],
     /// Per-byte reliability (min SOVA reliability of the byte's bits; larger = better).
-    pub rel: [f32; 90],
+    pub rel: [f32; 111],
     /// Inner code syndromes are zero (or, for pre/post-sync blocks, ID is clean).
     pub inner_clean: bool,
     /// Fractional sample position of the sync (relative to the track span start).
@@ -111,6 +111,8 @@ pub struct TrackReport {
     pub sync_hits: usize,
     pub audio: SectorStats,
     pub video: SectorStats,
+    /// HDV HD2 main sector (139 blocks).
+    pub main: SectorStats,
     pub subcode: SectorStats,
     /// Mean squared equalizer error on clean blocks (target units).
     pub eq_mse: f32,
@@ -126,6 +128,22 @@ pub struct SectorStats {
     pub found: usize,
     pub id_ok: usize,
     pub clean: usize,
+    /// Blocks whose validated ID carries exactly the expected sync block number (strong
+    /// evidence that this sector layout is really on tape).
+    pub id_match: usize,
+}
+
+/// State changes caused by decoding one track, to be merged into the master channel in track
+/// order (see `ReadChannel::read_track_isolated`).
+#[derive(Clone)]
+pub struct TrackDelta {
+    trainer: Option<LsTrainer>,
+    training: bool,
+    rate_obs: f64,
+    /// per sector: (offset, rate) measured in this track
+    off_obs: [Option<(f64, f64)>; 3],
+    offs_reset: bool,
+    corrected_trained: u64,
 }
 
 const LEAD: isize = 12;
@@ -134,6 +152,10 @@ const LEAD: isize = 12;
 pub struct ReadChannel {
     pub cfg: ReadConfig,
     fmt: std::sync::Arc<dyn TrackFormat>,
+    /// HDV HD2 mode (main sector instead of audio/video).
+    hd2: bool,
+    /// Sync pattern of the primary (video / main) sector.
+    pat_primary: SyncPattern,
     ip: Interpolator,
     det_f: SyncDetector,
     det_d: SyncDetector,
@@ -156,6 +178,12 @@ pub struct ReadChannel {
     pub force_train: bool,
     /// Blocks trained after inner-RS correction (diagnostic).
     pub corrected_trained: u64,
+    /// Isolated mode: no retraining / rate update at the end of a track; the deltas are
+    /// recorded instead.
+    defer: bool,
+    last_training: bool,
+    obs_off: [Option<(f64, f64)>; 3],
+    obs_reset: bool,
     /// Profiling accumulators (ns): interp, eq, viterbi, post (deframe+checks), calls.
     pub prof: [u64; 5],
 }
@@ -176,6 +204,7 @@ fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
             _ => None,
         },
         SectorKind::Subcode => (s < 12).then_some(100 * s),
+        SectorKind::Main => (s < 139).then_some(925 * s),
         SectorKind::Iti => None,
     }
 }
@@ -183,6 +212,7 @@ fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
 fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
     match (kind, syb) {
         (SectorKind::Subcode, _) => 12,
+        (SectorKind::Main, _) => 111,
         (SectorKind::Audio, 0 | 1 | 16) | (SectorKind::Video, 17 | 18 | 168) => 6,
         _ => 90,
     }
@@ -193,13 +223,22 @@ fn syb_range(kind: SectorKind) -> std::ops::RangeInclusive<u8> {
         SectorKind::Audio => 0..=16,
         SectorKind::Video => 17..=168,
         SectorKind::Subcode => 0..=11,
+        SectorKind::Main => 0..=138,
         SectorKind::Iti => 1..=0,
     }
 }
 
 impl ReadChannel {
     pub fn new(cfg: ReadConfig, fmt: std::sync::Arc<dyn TrackFormat>) -> Self {
-        let det_f = SyncDetector::new(SYNC_F, cfg.sps, cfg.pw50);
+        let hd2 = fmt.sector(SectorKind::Main).is_some();
+        let mut pat_primary = if hd2 { fmt.sector(SectorKind::Main).unwrap().sync } else { SYNC_F };
+        if hd2 {
+            if let Ok(v) = std::env::var("DVRF_HDV_SYNC") {
+                let bits = v.chars().filter(|c| *c == '0' || *c == '1').fold(0u32, |a, c| (a << 1) | (c == '1') as u32);
+                pat_primary = SyncPattern { bits, len: 17 };
+            }
+        }
+        let det_f = SyncDetector::new(pat_primary, cfg.sps, cfg.pw50);
         let det_d = SyncDetector::new(SYNC_D, cfg.sps, cfg.pw50);
         // bootstrap: no equalization, 7-tap Lorentzian transition response
         let boot: Vec<f32> = (-3..=3).map(|i| lorentzian(i as f64, cfg.pw50) as f32).collect();
@@ -211,6 +250,8 @@ impl ReadChannel {
         ReadChannel {
             cfg,
             fmt,
+            hd2,
+            pat_primary,
             ip: Interpolator::new(),
             det_f,
             det_d,
@@ -230,7 +271,32 @@ impl ReadChannel {
             sector_off: [None; 3],
             force_train: false,
             corrected_trained: 0,
+            defer: false,
+            last_training: false,
+            obs_off: [None; 3],
+            obs_reset: false,
             prof: [0; 5],
+        }
+    }
+
+    fn primary_kind(&self) -> SectorKind {
+        if self.hd2 { SectorKind::Main } else { SectorKind::Video }
+    }
+
+    /// HD2 ID validation: the inner RS(109,99) covers ID0..ID2. Clean syndromes -> Ok;
+    /// otherwise a decode with <= 5 symbol errors (and a plausible block number) -> Corrected
+    /// with the corrected ID returned (the block bytes stay as read).
+    fn hd2_id_check(&self, blk: &mut RawSyncBlock) -> IdCheck {
+        let code = crate::format::hd2::inner();
+        let mut synd = [0u8; 16];
+        if code.syndromes(&blk.bytes[2..111], &mut synd) {
+            return IdCheck::Ok;
+        }
+        let mut cw = [0u8; 109];
+        cw.copy_from_slice(&blk.bytes[2..111]);
+        match code.decode(&mut cw, &[]) {
+            Ok(info) if info.corrected() <= 5 && cw[1] < 139 => IdCheck::Corrected { id0: cw[0], id1: cw[1], idp: cw[2], bits: info.corrected() as u8 },
+            _ => IdCheck::Uncorrectable,
         }
     }
 
@@ -256,13 +322,19 @@ impl ReadChannel {
         // 1. Video sector first: it has ~150 syncs, so a median-robust fit is reliable.
         //    Afterwards audio/subcode are located relative to it via the nominal layout.
         let min_dist = 40.0 * sps;
+        let pk = self.primary_kind();
+        let (win_c, win_h) = if self.hd2 { (5000.0, 5000.0) } else { (3000.0, 2500.0) };
+        let max_tries = if self.hd2 { 100 } else { 300 };
         let training = self.force_train || !self.trained || self.tracks_seen % 8 == 0;
+        self.last_training = training;
+        self.obs_off = [None; 3];
+        self.obs_reset = false;
         let mut anchors: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut hits: Vec<SyncHit> = Vec::new();
         let mut vfit = None;
         for attempt in 0..2 {
             let (vlo, vhi) = match (attempt, self.sector_off[1]) {
-                (0, Some(o)) => ((o - 2500.0 * sps).max(0.0), (o + 2500.0 * sps).min(len)),
+                (0, Some(o)) => ((o - win_h * sps).max(0.0), (o + win_h * sps).min(len)),
                 _ => (0.0, len * 0.985),
             };
             hits.clear();
@@ -272,12 +344,12 @@ impl ReadChannel {
             hits.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
             let mut tries = 0;
             for h in hits.iter() {
-                if anchors[1].len() >= 8 || tries >= 300 {
+                if anchors[1].len() >= 8 || tries >= max_tries {
                     break;
                 }
                 tries += 1;
                 if let Some((kind, syb)) = self.probe_id(x, h.pos, sps, false) {
-                    if kind == SectorKind::Video {
+                    if kind == pk {
                         anchors[1].push((bitpos(kind, syb).unwrap(), h.pos));
                     }
                 }
@@ -292,11 +364,17 @@ impl ReadChannel {
                 break;
             }
             self.sector_off = [None; 3];
+            self.obs_reset = true;
         }
         let t_scan = t_start.elapsed();
         if let Some((p0v, rv)) = vfit {
-            let vnom = self.fmt.sector(SectorKind::Video).unwrap().nominal_offset_bits as f64;
-            for (si, kind, det_d) in [(0usize, SectorKind::Audio, false), (2usize, SectorKind::Subcode, true)] {
+            let vnom = self.fmt.sector(pk).unwrap().nominal_offset_bits as f64;
+            let rel_sectors: &[(usize, SectorKind, bool)] = if self.hd2 {
+                &[(2usize, SectorKind::Subcode, true)]
+            } else {
+                &[(0usize, SectorKind::Audio, false), (2usize, SectorKind::Subcode, true)]
+            };
+            for &(si, kind, det_d) in rel_sectors {
                 let nom = self.fmt.sector(kind).unwrap().nominal_offset_bits as f64;
                 let pred = p0v + (nom - vnom) * rv;
                 let span_bits = if kind == SectorKind::Audio { 11_200.0 } else { 1_200.0 };
@@ -331,17 +409,23 @@ impl ReadChannel {
         }
         let t_ids = t_start.elapsed();
         // 3./4. per sector fit and decode every expected block
-        for kind in [SectorKind::Audio, SectorKind::Video, SectorKind::Subcode] {
+        let kinds: &[SectorKind] = if self.hd2 {
+            &[SectorKind::Main, SectorKind::Subcode]
+        } else {
+            &[SectorKind::Audio, SectorKind::Video, SectorKind::Subcode]
+        };
+        for &kind in kinds {
             let si = sector_index(kind);
             let Some((p0, r)) = fit_line(&anchors[si], sps) else {
                 continue;
             };
-            if kind == SectorKind::Video {
+            if kind == pk {
                 rep.video_sps = r;
             }
             // remember where this sector's first sync sits within a span (for windowed scans);
             // the video scan window is placed near its start, where the anchors come from.
-            let off = p0 + if kind == SectorKind::Video { 3000.0 * r } else { 0.0 };
+            let off = p0 + if kind == pk { win_c * r } else { 0.0 };
+            self.obs_off[si] = Some((off, r));
             self.sector_off[si] = Some(match self.sector_off[si] {
                 Some(o) if (o - off).abs() < 3000.0 * r => o + 0.3 * (off - o),
                 _ => off,
@@ -349,11 +433,13 @@ impl ReadChannel {
             let st = match kind {
                 SectorKind::Audio => &mut rep.audio,
                 SectorKind::Video => &mut rep.video,
+                SectorKind::Main => &mut rep.main,
                 _ => &mut rep.subcode,
             };
             let mut stats = SectorStats::default();
             // phase 1: locate every expected sync block
             let det = if kind == SectorKind::Subcode { &self.det_d } else { &self.det_f };
+            let block_span = if kind == SectorKind::Main { 950.0 } else { 800.0 };
             let mut locs: Vec<(u8, f64, f64, f32)> = Vec::new(); // syb, bitpos, pos, score
             // flywheel: search around the fit plus the most recent measured residual,
             // seeded at the strongest anchor and run outward in both directions.
@@ -362,7 +448,7 @@ impl ReadChannel {
             let mut found: Vec<Option<(f64, f32)>> = vec![None; sybs.len()];
             let valid: Vec<bool> = bps.iter().map(|&bp| {
                 let pred = p0 + bp * r;
-                pred >= 0.0 && pred + 800.0 * r <= len
+                pred >= 0.0 && pred + block_span * r <= len
             }).collect();
             // seed: block closest to the anchor median
             let seed = {
@@ -451,6 +537,10 @@ impl ReadChannel {
                 }
                 if blk.id_status != IdStatus::Inferred {
                     stats.id_ok += 1;
+                    let idm = if kind == SectorKind::Subcode { blk.id[1] & 0x0f } else { blk.id[1] };
+                    if idm == syb {
+                        stats.id_match += 1;
+                    }
                 }
                 if blk.inner_clean {
                     stats.clean += 1;
@@ -463,6 +553,9 @@ impl ReadChannel {
         rep.timing_us = [t_scan.as_micros() as u32, (t_ids - t_scan).as_micros() as u32, (t_dec - t_ids).as_micros() as u32];
         if self.mse_acc.1 > 0 {
             rep.eq_mse = (self.mse_acc.0 / self.mse_acc.1 as f64) as f32;
+        }
+        if self.defer {
+            return rep;
         }
         if rep.video_sps > 0.0 {
             self.rate += 0.3 * (rep.video_sps - self.rate);
@@ -477,6 +570,58 @@ impl ReadChannel {
             self.trainer.decay(0.3);
         }
         rep
+    }
+
+    /// Decode one track on a (cloned) channel without letting it learn: the training
+    /// statistics and timing observations are returned as a [`TrackDelta`] that the owner of
+    /// the master channel merges in track order with [`ReadChannel::apply_delta`]. `seq` is
+    /// the per-head track sequence number (drives the periodic-training schedule).
+    pub fn read_track_isolated(&mut self, x: &[f32], out: &mut Vec<RawSyncBlock>, seq: usize) -> (TrackReport, TrackDelta) {
+        self.trainer.clear();
+        self.corrected_trained = 0;
+        self.tracks_seen = seq;
+        self.defer = true;
+        let rep = self.read_track(x, out);
+        self.defer = false;
+        let d = TrackDelta {
+            trainer: (self.trainer.count > 0).then(|| self.trainer.clone()),
+            training: self.last_training,
+            rate_obs: rep.video_sps,
+            off_obs: self.obs_off,
+            offs_reset: self.obs_reset,
+            corrected_trained: self.corrected_trained,
+        };
+        (rep, d)
+    }
+
+    /// Merge the effect of one isolated track decode (call in track order).
+    pub fn apply_delta(&mut self, d: &TrackDelta) {
+        if d.offs_reset {
+            self.sector_off = [None; 3];
+        }
+        for si in 0..3 {
+            if let Some((off, r)) = d.off_obs[si] {
+                self.sector_off[si] = Some(match self.sector_off[si] {
+                    Some(o) if (o - off).abs() < 3000.0 * r => o + 0.3 * (off - o),
+                    _ => off,
+                });
+            }
+        }
+        if d.rate_obs > 0.0 {
+            self.rate += 0.3 * (d.rate_obs - self.rate);
+        }
+        self.corrected_trained += d.corrected_trained;
+        self.tracks_seen += 1;
+        if let Some(t) = &d.trainer {
+            self.trainer.merge(t);
+        }
+        if d.training && self.trainer.count > if self.trained { 30_000 } else { 12_000 } {
+            if let Some(des) = self.trainer.solve() {
+                self.set_design(des);
+                self.trained = true;
+            }
+            self.trainer.decay(0.3);
+        }
     }
 
     /// Start from a previously trained equalizer/target (e.g. from another tape on the
@@ -515,6 +660,16 @@ impl ReadChannel {
     /// ID-only (two codeword) hard decode of a candidate sync; returns sector and syb if
     /// the ID parity checks.
     fn probe_id(&mut self, x: &[f32], pos: f64, r: f64, subcode: bool) -> Option<(SectorKind, u8)> {
+        if self.hd2 && !subcode {
+            // HD2: the ID is protected by the full inner RS code, so decode the whole block
+            let soft = std::mem::replace(&mut self.soft_now, false);
+            let blk = self.decode_block(x, pos, r, 111, SectorKind::Main, 255, false);
+            self.soft_now = soft;
+            if blk.id_status == IdStatus::Inferred || blk.id[1] >= 139 {
+                return None;
+            }
+            return Some((SectorKind::Main, blk.id[1]));
+        }
         let kind0 = if subcode { SectorKind::Subcode } else { SectorKind::Video };
         let soft = std::mem::replace(&mut self.soft_now, false);
         let blk = self.decode_block(x, pos, r, 6, kind0, 0, false);
@@ -549,6 +704,9 @@ impl ReadChannel {
                 let mut cw = [0u8; 85];
                 cw.copy_from_slice(&b.bytes[5..90]);
                 matches!(ecc::RsCode::dv_inner().decode(&mut cw, &[]), Ok(i) if i.corrected() <= 3)
+            } else if b.nbytes == 111 {
+                // HD2: Corrected means the RS decode succeeded with <= 5 symbol errors
+                b.id_status == IdStatus::Corrected
             } else {
                 false
             }
@@ -580,7 +738,7 @@ impl ReadChannel {
             }
         }
         self.soft_now = soft_saved;
-        if !ok && self.cfg.soft && self.soft_now && (nbytes == 90 || nbytes == 12) {
+        if !ok && self.cfg.soft && self.soft_now && (nbytes == 90 || nbytes == 111 || nbytes == 12) {
             // soft output only where the ECC will need erasure information
             best = self.decode_block(x, bpos, br, nbytes, kind, syb, false);
         }
@@ -701,8 +859,8 @@ impl ReadChannel {
             id: [0; 3],
             id_status: IdStatus::Inferred,
             nbytes: nbytes as u8,
-            bytes: [0; 90],
-            rel: [0.0; 90],
+            bytes: [0; 111],
+            rel: [0.0; 111],
             inner_clean: false,
             pos,
             sync_score: 0.0,
@@ -720,7 +878,8 @@ impl ReadChannel {
         let rel_opt = if self.cfg.soft && self.soft_now { Some(&self.relb[j0..]) } else { None };
         deframe(&self.bits[j0..], rel_opt, nbytes, &mut blk.bytes, Some(&mut blk.rel));
         let (id0, id1, idp) = (blk.bytes[2], blk.bytes[3], blk.bytes[4]);
-        match ecc::id_check(id0, id1, idp) {
+        let idc = if nbytes == 111 { self.hd2_id_check(&mut blk) } else { ecc::id_check(id0, id1, idp) };
+        match idc {
             IdCheck::Ok => {
                 blk.id = [id0, id1, idp];
                 blk.id_status = IdStatus::Ok;
@@ -733,7 +892,10 @@ impl ReadChannel {
                 blk.id = [id0, id1, idp];
             }
         }
-        if blk.id_status != IdStatus::Inferred {
+        if blk.id_status != IdStatus::Inferred && nbytes == 111 {
+            // the HD2 ID is RS-protected: trust it over the expected position
+            blk.syb = blk.id[1];
+        } else if blk.id_status != IdStatus::Inferred {
             let s = if kind == SectorKind::Subcode { blk.id[1] & 0x0f } else { blk.id[1] };
             if syb_hint == 0 && kind != SectorKind::Subcode || s == syb_hint {
                 blk.syb = s;
@@ -744,6 +906,7 @@ impl ReadChannel {
         let mut synd = [0u8; 16];
         blk.inner_clean = match nbytes {
             90 => ecc::RsCode::dv_inner().syndromes(&blk.bytes[5..90], &mut synd),
+            111 => blk.id_status == IdStatus::Ok,
             12 => {
                 let mut b = [0u8; 7];
                 b.copy_from_slice(&blk.bytes[5..12]);
@@ -752,7 +915,26 @@ impl ReadChannel {
             _ => blk.id_status == IdStatus::Ok,
         };
         self.prof[3] += tp3.elapsed().as_nanos() as u64;
-        if train && blk.id_status == IdStatus::Ok && nbytes == 90 {
+        if train && nbytes == 111 && blk.id_status != IdStatus::Inferred {
+            if blk.inner_clean || self.cfg.train_dd_all {
+                self.train_on(n, kmin, l);
+            } else if self.cfg.train_corrected {
+                let mut cw = [0u8; 109];
+                cw.copy_from_slice(&blk.bytes[2..111]);
+                if let Ok(info) = crate::format::hd2::inner().decode(&mut cw, &[]) {
+                    if info.corrected() <= 5 {
+                        let mut fixed = blk.bytes;
+                        fixed[2..111].copy_from_slice(&cw);
+                        self.reencode_bits(j0, &fixed, 111, kind);
+                        self.train_on(n, kmin, l);
+                        self.corrected_trained += 1;
+                    }
+                }
+            }
+        } else if train && nbytes == 12 && self.hd2 && blk.inner_clean && blk.id_status == IdStatus::Ok {
+            // HD2 bootstrap: the main sync is not yet trusted, so learn from the subcode sector
+            self.train_on(n, kmin, l);
+        } else if train && blk.id_status == IdStatus::Ok && nbytes == 90 {
             if blk.inner_clean || self.cfg.train_dd_all {
                 self.train_on(n, kmin, l);
             } else if self.cfg.train_corrected {
@@ -765,7 +947,7 @@ impl ReadChannel {
                     if info.corrected() <= 3 {
                         let mut fixed = blk.bytes;
                         fixed[5..90].copy_from_slice(&cw);
-                        self.reencode_bits(j0, &fixed, 90);
+                        self.reencode_bits(j0, &fixed, 90, kind);
                         self.train_on(n, kmin, l);
                         self.corrected_trained += 1;
                     }
@@ -778,7 +960,7 @@ impl ReadChannel {
     /// Overwrite `self.bits` (from index `j0`, laid out as for `deframe`) with the NRZ
     /// sequence that encodes `bytes` (de-randomized, positions 2..nbytes), keeping the
     /// detected sync polarity and 24/25 extra bits.
-    fn reencode_bits(&mut self, j0: usize, bytes: &[u8; 90], nbytes: usize) {
+    fn reencode_bits(&mut self, j0: usize, bytes: &[u8; 111], nbytes: usize, kind: SectorKind) {
         let a = &mut self.bits[j0..];
         // d_k = a_k ^ a_{k-2}, k relative to the sync start; a[k + 2] holds a_k
         let ncw = nbytes / 3;
@@ -802,7 +984,7 @@ impl ReadChannel {
             put(base + 16, raw[3 * c + 2], &mut d);
         }
         // sync: take the pattern with the detected polarity
-        let pat = crate::format::SYNC_F;
+        let pat = if kind == SectorKind::Main { self.pat_primary } else { crate::format::SYNC_F };
         let agree = (0..17).filter(|&i| a[i + 2] == pat.bit(i)).count();
         let inv = agree < 9;
         for i in 0..17 {
@@ -861,7 +1043,7 @@ impl ReadChannel {
 fn sector_index(k: SectorKind) -> usize {
     match k {
         SectorKind::Audio => 0,
-        SectorKind::Video => 1,
+        SectorKind::Video | SectorKind::Main => 1,
         _ => 2,
     }
 }

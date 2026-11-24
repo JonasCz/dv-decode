@@ -4,8 +4,9 @@
 //! 0b0010100, producing 29h 7Dh 50h B7h 9Ch ACh … (verified against IEC 61834-2
 //! tables 11/12/28). Index 0 of [`PATTERN`] corresponds to byte position 2.
 
-/// Number of pattern bytes needed for a 90-byte sync block (positions 2..=89).
-pub const PATTERN_LEN: usize = 88;
+/// Number of pattern bytes: enough for the 111-byte HDV main sync block (positions 2..=110);
+/// 90-byte DV blocks use the first 88.
+pub const PATTERN_LEN: usize = 109;
 
 const fn build() -> [u8; PATTERN_LEN] {
     let mut out = [0u8; PATTERN_LEN];
@@ -43,5 +44,10 @@ mod tests {
         // table 12, byte positions 46.. and 89
         assert_eq!(PATTERN[46 - 2], 0xF7);
         assert_eq!(PATTERN[89 - 2], 0xBA);
+        // IEC 61834-11 table 6
+        assert_eq!(PATTERN[90 - 2], 0x32);
+        assert_eq!(PATTERN[100 - 2], 0x2D);
+        assert_eq!(PATTERN[101 - 2], 0xE7);
+        assert_eq!(PATTERN[110 - 2], 0x70);
     }
 }

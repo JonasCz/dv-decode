@@ -134,7 +134,7 @@ Next steps:
 * Multi-pass: parse ABST from subcode IDs, key `TrackStore` by it, report incomplete ranges.
 * ITI sector decode (APT/TIA for the DIF header), pilot-based track parity.
 * Noise-predictive Viterbi / longer GPR targets; SOVA speed-up; interpolator cost.
-* Determinism of threaded mode (workers adapt independently).
+* ~~Determinism of threaded mode~~ done: see "Determinism" below.
 * PAL (625-50) sector table verification, DVCAM/LP (crosstalk), HDV payload.
 
 ### PAL LP test (rfA_pal-lp-test-2, 2026-11-21)
@@ -150,3 +150,35 @@ Next steps:
 * Ideas for weak reads: per-head equalizers (heads in different condition), multi-read combining
   (average aligned equalized samples of re-reads: +3 dB per doubling, noise is independent),
   soft iterative product decoding (Chase-Pyndiah, ~1-2 dB), DDNP/NPML (~0.5 dB).
+
+## Determinism (2026-11-24)
+
+Output is a pure function of the input: identical for any `-j` and any scheduling (verified by
+byte-identical `analyze` totals and `.dv` files, -j 1 vs -j 16 vs repeat, HDV and PAL captures).
+Bootstrap (training until the equalizer converges) runs inline on the main thread. Afterwards
+tracks are decoded in fixed batches of 32 (`pipeline::BATCH`): each track decodes on a private
+clone of a frozen read-channel snapshot (`ReadChannel::read_track_isolated`) and returns only a
+`TrackDelta` (LS training statistics, rate/sector-offset observations). The main thread merges
+the deltas strictly in track-index order into the master channels (`apply_delta`, which also
+runs the periodic solve); batch b decodes against the master state after all tracks of batches
+< b-1 (one batch of pipelining lag, so threads stay busy). The periodic-training schedule is
+keyed by track index, not by per-worker counters. The only RNG is the CLI's `--snr` noise,
+which uses a fixed seed.
+
+## Automatic format detection (2026-11-24)
+
+`dvrf analyze|decode` detects the recorded format per track and follows changes within one
+capture (`detect.rs`, `pipeline.rs`). `DetectedFormat` = DvSd525 / DvSd625 / Hdv1_720p60/50 /
+Hdv2_1080i60/50 / Unknown.
+* Steady state is cheap: a track is decoded with the family of the last confident track; only if
+  that yields < 12 validated IDs (`SectorStats::id_match`: ID valid *and* equal to the expected
+  sync block number) is the other family (SD layout vs HD2 main sector) tried too.
+* The equalizer is shared across families (same deck): an untrained family inherits the other's.
+* `FormatTracker` (hysteresis, default 20 tracks): junk tracks are neutral; a switch needs N
+  consecutive confident tracks of another format; held tracks join the new segment on
+  confirmation (`TrackOutput::{detected_format, active_format, segment, format_change}`).
+* 525 vs 625: AAUX source pack 50/60 flag (bit 6 of PC3; seen on a 625 capture), else track pair
+  >= 5. HD1 vs DV SD: heuristic on the DTV 5_SB-unit TS mapping in the video sector
+  (`hd1_packet_count`), pending ITI/TIA (AP2) decoding. HD2 rate: assumed 60 until the payload
+  layer calls `Decoder::report_hd2_rate`.
+* Untested on real tape: 525 evidence, HD1, HD2/50 (synthetic unit tests only).

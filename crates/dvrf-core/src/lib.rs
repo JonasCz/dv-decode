@@ -3,6 +3,7 @@
 //! See `ARCHITECTURE.md` at the repository root for the overall design.
 
 pub mod assemble;
+pub mod detect;
 pub mod dif;
 pub mod ecc;
 pub mod format;
