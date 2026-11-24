@@ -65,9 +65,13 @@ impl TapeAssembler {
         // is the first value of the most popular adjacent pair
         let t = self.tpf as usize;
         let mut best = (0u32, 0u32);
+        // Ties happen when only one head's passes yield ABST (e.g. one head mistracks): all
+        // votes then land on one value and both adjacent pairs score equally. Frames start
+        // at an even ABST (ABST = 0 at the start of a recording), so prefer even offsets.
         for o in 0..t {
             let v = self.offset_votes[o] + self.offset_votes[(o + 1) % t];
-            if v > best.1 || (v == best.1 && self.offset_votes[o] > self.offset_votes[best.0 as usize]) {
+            let better = v > best.1 || (v == best.1 && o % 2 == 0 && best.0 % 2 == 1);
+            if better {
                 best = (o as u32, v);
             }
         }
