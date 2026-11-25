@@ -103,6 +103,7 @@ impl Hd2Pipeline {
             if self.keep_unit_stats {
                 self.units.push(u.stats);
             }
+            let _p = crate::prof::scope(crate::prof::Stage::Demux);
             for ev in self.demux.push_unit(&u) {
                 self.note_rate(&ev);
                 self.mux.push(&ev);

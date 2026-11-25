@@ -72,6 +72,21 @@ pub fn cw_location(n: usize, j: usize) -> (usize, usize, usize) {
     (t, s, n % 96 + 5)
 }
 
+/// `cw_location` for all codewords as (grid row `t * SBS_PER_TRACK + s`, byte in SB area).
+fn cw_locations() -> &'static [(u16, u8)] {
+    static T: std::sync::OnceLock<Vec<(u16, u8)>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut v = Vec::with_capacity(CODEWORDS * SBS_PER_TRACK);
+        for n in 0..CODEWORDS {
+            for j in 0..SBS_PER_TRACK {
+                let (t, s, b) = cw_location(n, j);
+                v.push(((t * SBS_PER_TRACK + s) as u16, (b - 5) as u8));
+            }
+        }
+        v
+    })
+}
+
 /// Statistics of one ECC unit decode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EccStats {
@@ -128,6 +143,7 @@ impl EccUnit {
 
 /// Run the outer decode over 16 (possibly missing) tracks.
 pub fn decode_unit(tracks: &[Option<Hd2TrackIn>; TRACKS_PER_UNIT], abs_track: Option<u64>, unit_id: u32) -> EccUnit {
+    let _p = crate::prof::scope(crate::prof::Stage::OuterUnit);
     let code = RsCode::hdv_outer();
     let mut grid = vec![[0u8; SB_AREA]; TRACKS_PER_UNIT * SBS_PER_TRACK];
     let mut good = vec![false; TRACKS_PER_UNIT * SBS_PER_TRACK];
@@ -148,13 +164,14 @@ pub fn decode_unit(tracks: &[Option<Hd2TrackIn>; TRACKS_PER_UNIT], abs_track: Op
     let mut cw = [0u8; SBS_PER_TRACK];
     let mut loc = [(0usize, 0usize); SBS_PER_TRACK];
     let mut era = [0usize; SBS_PER_TRACK];
+    let locs = cw_locations();
     for n in 0..CODEWORDS {
         let mut ne = 0;
         for j in 0..SBS_PER_TRACK {
-            let (t, s, b) = cw_location(n, j);
-            let gi = t * SBS_PER_TRACK + s;
-            loc[j] = (gi, b - 5);
-            cw[j] = grid[gi][b - 5];
+            let (gi, b) = locs[n * SBS_PER_TRACK + j];
+            let (gi, b) = (gi as usize, b as usize);
+            loc[j] = (gi, b);
+            cw[j] = grid[gi][b];
             if !good[gi] {
                 era[ne] = j;
                 ne += 1;

@@ -146,7 +146,7 @@ impl Default for DetectConfig {
     }
 }
 
-/// 525/625 evidence of an SD-layout track: 50/60 flag of the AAUX source pack (bit 6 of PC3),
+/// 525/625 evidence of an SD-layout track: 50/60 flag of the AAUX source pack (bit 5 of PC3),
 /// else track pair number evidence.
 pub fn sd_system_hint(t: &DecodedTrack) -> Option<System> {
     let mut v = [0u32; 2]; // [525, 625]
@@ -155,7 +155,7 @@ pub fn sd_system_hint(t: &DecodedTrack) -> Option<System> {
         if t.audio.status[i].good() {
             let d = &t.audio.data[i];
             if d[0] == 0x50 {
-                v[((d[3] >> 6) & 1) as usize] += 1;
+                v[((d[3] >> 5) & 1) as usize] += 1; // PC3 = 1 | ML | 50/60 | STYPE
             }
         }
     }
@@ -335,6 +335,8 @@ impl FormatTracker {
             Ev::Fmt(k, s) => DetectedFormat::new(k, s.unwrap_or(System::Sd525_60)),
         };
         if !self.cfg.auto {
+            // forced format: every track is that format (not junk)
+            o.detected_format = self.active();
             self.release(o, false, out);
             return;
         }

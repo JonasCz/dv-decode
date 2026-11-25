@@ -1,9 +1,30 @@
-/docs/
-/target/
+# build output (any crate / worktree)
+target/
+*.pdb
+*.exe
+*.stackdump
+
+# captures and decoded media (large)
 *.s16
+*.u8
+*.s8
+*.f32
+*.raw
+*.bin
 *.dv
+*.m2t
+*.avi
 *.mkv
+*.wav
 /out/
 /scratch/
-*.stackdump
-*.m2t
+
+# reference material (standards, books, conversions): local only; project docs/*.md are tracked
+/docs/books/
+/docs/md/
+/docs/raw/
+/docs/standards/
+
+# local tool state
+.claude/worktrees/
+.claude/settings.local.json

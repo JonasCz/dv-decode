@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackSpan {
     /// Absolute sample index of the first sample (inclusive), margin included.
@@ -71,28 +72,28 @@ impl TrackSegmenter {
     }
 
     /// Feed raw samples; completed spans are appended to `out`.
-    pub fn push(&mut self, x: &[f32], out: &mut Vec<TrackSpan>) {
+    pub fn push<T: super::Sample>(&mut self, x: &[T], out: &mut Vec<TrackSpan>) {
         let mut i = 0;
         while i < x.len() {
             let take = (self.block - self.acc_n).min(x.len() - i);
             let seg = &x[i..i + take];
-            let mut acc = (seg[0] - self.prev) * (seg[0] - self.prev);
+            let mut acc = (seg[0].f() - self.prev) * (seg[0].f() - self.prev);
             let mut lanes = [0f32; 16];
             let (a, b) = (&seg[..take - 1], &seg[1..]);
             let mut ca = a.chunks_exact(16);
             let mut cb = b.chunks_exact(16);
             for (xa, xb) in (&mut ca).zip(&mut cb) {
                 for l in 0..16 {
-                    let d = xb[l] - xa[l];
+                    let d = xb[l].f() - xa[l].f();
                     lanes[l] += d * d;
                 }
             }
             for (xa, xb) in ca.remainder().iter().zip(cb.remainder()) {
-                let d = xb - xa;
+                let d = xb.f() - xa.f();
                 lanes[0] += d * d;
             }
             acc += lanes.iter().sum::<f32>();
-            self.prev = seg[take - 1];
+            self.prev = seg[take - 1].f();
             self.acc += acc;
             self.acc_n += take;
             self.abs += take as u64;
@@ -221,5 +222,27 @@ impl TrackSegmenter {
                 out.push(TrackSpan { start: (ls as u64).saturating_sub(self.margin), end: self.abs });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn bench_segmenter() {
+        let sps = 80e6 / 41.85e6;
+        let period = 80e6 / 299.7;
+        let n = 1 << 20;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.7).sin() * if (i as f64 % period) < 2000.0 { 0.1 } else { 1.0 })).collect();
+        let mut s = TrackSegmenter::new(sps, period);
+        let mut out = Vec::new();
+        let mut best = f64::INFINITY;
+        for _ in 0..40 {
+            let t0 = std::time::Instant::now();
+            s.push(std::hint::black_box(&x), &mut out);
+            best = best.min(t0.elapsed().as_secs_f64() * 1e9 / n as f64);
+        }
+        println!("segmenter: {best:.3} ns/sample ({} spans)", out.len());
     }
 }

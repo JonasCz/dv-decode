@@ -55,7 +55,7 @@ impl SyncDetector {
         self.tmpl.len()
     }
 
-    #[inline]
+    #[cfg(test)]
     fn corr_at(&self, x: &[f32], start: usize) -> f32 {
         let s = &x[start..start + self.tmpl.len()];
         let mut acc = 0.0f32;
@@ -67,48 +67,123 @@ impl SyncDetector {
         acc / (self.norm * en.sqrt() + 1e-12)
     }
 
+    /// `out[i] = corr_at(x, s0 + i)`, vectorized across positions. The dot products are
+    /// summed in the same order as `corr_at` (64 positions held in registers across all
+    /// template taps); the window energies come from an f64 running sum (equal up to f32
+    /// rounding).
+    fn corr_range(&self, x: &[f32], s0: usize, out: &mut [f32]) {
+        const B: usize = 64;
+        let l = self.tmpl.len();
+        let m = out.len();
+        if m == 0 {
+            return;
+        }
+        let xs = &x[s0..s0 + m + l - 1];
+        // window energies e[i] = sum x[i..i+l]^2 as running sums, 8 independent chains
+        // (segments of the range) so the f64 adds pipeline / vectorize
+        const C: usize = 8;
+        // short ranges (flywheel searches): one chain, no extra window sums
+        let nc = if m < 256 { 1 } else { C };
+        let seg = m.div_ceil(nc);
+        let mut e = [0f64; C];
+        let e = &mut e[..nc];
+        for (c, ec) in e.iter_mut().enumerate() {
+            let st = (c * seg).min(m);
+            *ec = xs[st..st + l - 1].iter().map(|v| (*v as f64) * (*v as f64)).sum();
+        }
+        for j in 0..seg {
+            for (c, ec) in e.iter_mut().enumerate() {
+                let i = c * seg + j;
+                if i < m {
+                    let add = xs[i + l - 1] as f64;
+                    *ec += add * add;
+                    out[i] = *ec as f32;
+                    let sub = xs[i] as f64;
+                    *ec -= sub * sub;
+                }
+            }
+        }
+        let mut i = 0;
+        while i + B <= m {
+            let mut acc = [0f32; B];
+            for (t, &w) in self.tmpl.iter().enumerate() {
+                let v: &[f32; B] = xs[i + t..i + t + B].try_into().unwrap();
+                for k in 0..B {
+                    acc[k] += v[k] * w;
+                }
+            }
+            for k in 0..B {
+                out[i + k] = acc[k] / (self.norm * out[i + k].max(0.0).sqrt() + 1e-12);
+            }
+            i += B;
+        }
+        for i in i..m {
+            let mut a = 0f32;
+            for (t, &w) in self.tmpl.iter().enumerate() {
+                a += xs[i + t] * w;
+            }
+            out[i] = a / (self.norm * out[i].max(0.0).sqrt() + 1e-12);
+        }
+    }
+
+    /// Valid start-sample range [lo_s, hi_s) for bit-0 instants in [lo, hi).
+    fn range(&self, x: &[f32], lo: f64, hi: f64) -> Option<(usize, usize)> {
+        let lo_s = (lo.floor() as isize - self.origin as isize).max(1) as usize;
+        let hi_s = (hi.ceil() as isize - self.origin as isize).min(x.len() as isize - self.tmpl.len() as isize - 1);
+        (hi_s > lo_s as isize).then_some((lo_s, hi_s as usize))
+    }
+
+    /// Best of `c[s - c0]` for s in [lo_s, hi_s) (first maximum of |c|) with parabolic
+    /// refinement; `c` must cover lo_s - 1 ..= hi_s.
+    fn best_of(&self, c: &[f32], c0: usize, lo_s: usize, hi_s: usize) -> SyncHit {
+        let mut best = (0usize, 0f32);
+        for s in lo_s..hi_s {
+            let v = c[s - c0];
+            if v.abs() > best.1.abs() {
+                best = (s, v);
+            }
+        }
+        let (s, v) = best;
+        // parabolic refinement on |c|
+        let cm = c[s - 1 - c0].abs();
+        let cp = c[s + 1 - c0].abs();
+        let v0 = v.abs();
+        let den = cm - 2.0 * v0 + cp;
+        let off = if den < 0.0 { (0.5 * (cm - cp) / den).clamp(-0.5, 0.5) } else { 0.0 };
+        SyncHit { pos: s as f64 + off as f64 + self.origin as f64, score: v }
+    }
+
     /// Best hit whose bit-0 instant lies in sample range [lo, hi). Returns None if the
     /// range doesn't fit in `x`.
     pub fn best_in(&self, x: &[f32], lo: f64, hi: f64) -> Option<SyncHit> {
-        let lo_s = (lo.floor() as isize - self.origin as isize).max(1) as usize;
-        let hi_s = (hi.ceil() as isize - self.origin as isize).min(x.len() as isize - self.tmpl.len() as isize - 1);
-        if hi_s <= lo_s as isize {
-            return None;
-        }
-        let hi_s = hi_s as usize;
-        let mut best = (0usize, 0f32);
-        for s in lo_s..hi_s {
-            let c = self.corr_at(x, s);
-            if c.abs() > best.1.abs() {
-                best = (s, c);
-            }
-        }
-        let (s, c) = best;
-        // parabolic refinement on |c|
-        let cm = self.corr_at(x, s - 1).abs();
-        let cp = self.corr_at(x, s + 1).abs();
-        let c0 = c.abs();
-        let den = cm - 2.0 * c0 + cp;
-        let off = if den < 0.0 { (0.5 * (cm - cp) / den).clamp(-0.5, 0.5) } else { 0.0 };
-        Some(SyncHit { pos: s as f64 + off as f64 + self.origin as f64, score: c })
+        let (lo_s, hi_s) = self.range(x, lo, hi)?;
+        let mut buf = [0f32; 64];
+        let mut v;
+        let c: &mut [f32] = if hi_s - lo_s + 2 <= buf.len() {
+            &mut buf[..hi_s - lo_s + 2]
+        } else {
+            v = vec![0f32; hi_s - lo_s + 2];
+            &mut v
+        };
+        self.corr_range(x, lo_s - 1, c);
+        Some(self.best_of(c, lo_s - 1, lo_s, hi_s))
     }
 
     /// All local maxima of |corr| above `thr` with bit-0 instants in [lo, hi), separated by
     /// at least `min_dist` samples (greedy, strongest first is not needed: scan order).
     pub fn scan(&self, x: &[f32], lo: f64, hi: f64, thr: f32, min_dist: f64, out: &mut Vec<SyncHit>) {
-        let lo_s = (lo.floor() as isize - self.origin as isize).max(1) as usize;
-        let hi_s = (hi.ceil() as isize - self.origin as isize).min(x.len() as isize - self.tmpl.len() as isize - 1);
-        if hi_s <= lo_s as isize {
-            return;
-        }
+        let Some((lo_s, hi_s)) = self.range(x, lo, hi) else { return };
+        // correlation over lo_s-1 ..= hi_s (everything the greedy search below can touch)
+        let c0 = lo_s - 1;
+        let mut c = vec![0f32; hi_s - lo_s + 2];
+        self.corr_range(x, c0, &mut c);
         let mut s = lo_s;
-        while s < hi_s as usize {
-            let c = self.corr_at(x, s);
-            if c.abs() >= thr {
-                // climb to local max within min_dist
-                let end = ((s as f64 + min_dist) as usize).min(hi_s as usize);
-                let lo2 = s as f64 + self.origin as f64;
-                if let Some(h) = self.best_in(x, lo2, end as f64 + self.origin as f64) {
+        while s < hi_s {
+            if c[s - c0].abs() >= thr {
+                // climb to local max within min_dist (same window as best_in(s, end))
+                let end = ((s as f64 + min_dist) as usize).min(hi_s);
+                if end > s {
+                    let h = self.best_of(&c, c0, s, end);
                     out.push(h);
                     s = (h.pos - self.origin as f64 + min_dist) as usize;
                     continue;
@@ -116,5 +191,53 @@ impl SyncDetector {
             }
             s += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::format::SYNC_F;
+    #[test]
+    fn range_matches_corr_at() {
+        let d = SyncDetector::new(SYNC_F, 1.911, 1.8);
+        let x: Vec<f32> = (0..5000).map(|n| ((n as f32 * 0.37).sin() + 0.3 * (n as f32 * 1.91).cos()) * 0.7).collect();
+        let mut c = vec![0f32; 3000];
+        d.corr_range(&x, 17, &mut c);
+        for (i, v) in c.iter().enumerate() {
+            let r = d.corr_at(&x, 17 + i);
+            assert!((v - r).abs() < 1e-5, "{i}: {v} vs {r}");
+        }
+    }
+    #[test]
+    #[ignore]
+    fn bench_corr() {
+        let d = SyncDetector::new(SYNC_F, 1.911, 1.8);
+        let x: Vec<f32> = (0..30000).map(|n| (n as f32 * 0.37).sin()).collect();
+        let mut c = vec![0f32; 25000];
+        let mut best = f64::INFINITY;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            d.corr_range(std::hint::black_box(&x), 10, &mut c);
+            best = best.min(t0.elapsed().as_secs_f64() * 1e9 / c.len() as f64);
+        }
+        println!("corr_range: {best:.2} ns/position ({} taps)", d.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_best_in() {
+        let d = SyncDetector::new(SYNC_F, 1.911, 1.8);
+        let x: Vec<f32> = (0..30000).map(|n| (n as f32 * 0.37).sin()).collect();
+        let mut best = f64::INFINITY;
+        let mut acc = 0.0;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for k in 0..1000 {
+                acc += d.best_in(std::hint::black_box(&x), 1000.0 + k as f64 * 20.0, 1009.6 + k as f64 * 20.0).unwrap().pos;
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1e9 / 1000.0);
+        }
+        println!("best_in (10 positions): {best:.0} ns/call {acc}");
     }
 }

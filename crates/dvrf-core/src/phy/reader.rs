@@ -14,7 +14,7 @@ use crate::ecc::{self, IdCheck};
 use crate::format::{SYNC_D, SYNC_F, SectorKind, SyncPattern, TrackFormat};
 
 use super::deframe::deframe;
-use super::eq::{EqDesign, LsTrainer};
+use super::eq::{EqDesign, LsTrainer, ROW};
 use super::interp::Interpolator;
 use super::sync::{SyncDetector, SyncHit, lorentzian};
 use super::viterbi::{Viterbi, transition_to_nrz};
@@ -138,15 +138,30 @@ pub struct SectorStats {
 #[derive(Clone)]
 pub struct TrackDelta {
     trainer: Option<LsTrainer>,
+    /// audio-sector equalizer statistics (SD only)
+    trainer_a: Option<LsTrainer>,
     training: bool,
     rate_obs: f64,
     /// per sector: (offset, rate) measured in this track
     off_obs: [Option<(f64, f64)>; 3],
     offs_reset: bool,
     corrected_trained: u64,
+    /// (error-free, expected) primary-sector blocks of this track
+    quality: (u32, u32),
 }
 
 const LEAD: isize = 12;
+
+static DBG_ANCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DBG_LOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DBG_NOGUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// `DVRF_TWOSTEP`: resample to T/2 then equalize (reference path) instead of the fused FIR.
+static DBG_TWOSTEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Debug switch from the environment, looked up once (not per block).
+fn debug_env(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
 
 #[derive(Clone)]
 pub struct ReadChannel {
@@ -157,6 +172,8 @@ pub struct ReadChannel {
     /// Sync pattern of the primary (video / main) sector.
     pat_primary: SyncPattern,
     ip: Interpolator,
+    /// AGC lag weights from [`Interpolator::power_weights`] (lag 0 and the symmetric pairs)
+    pw: [f32; 5],
     det_f: SyncDetector,
     det_d: SyncDetector,
     design: EqDesign,
@@ -166,12 +183,21 @@ pub struct ReadChannel {
     tracks_seen: usize,
     rate: f64,
     // scratch
+    /// T/2 samples of the last block (after AGC); only filled for training
     x2: Vec<f32>,
+    /// x2 geometry of the last decoded block: (start, step, gain, length)
+    x2_geom: (f64, f64, f32, usize),
+    /// even / odd samples of `x2` (two-step reference path)
+    xe: Vec<f32>,
+    xo: Vec<f32>,
+    train_rows: Vec<[f64; ROW]>,
+    tr: Vec<f32>,
+    zb: Vec<f32>,
+    train_d: Vec<f64>,
     y: Vec<f32>,
     bits: Vec<u8>,
     relb: Vec<f32>,
     mse_acc: (f64, usize),
-    last_mse: f32,
     soft_now: bool,
     sector_off: [Option<f64>; 3],
     /// Train on every track (used for extra bootstrap passes).
@@ -186,7 +212,47 @@ pub struct ReadChannel {
     obs_reset: bool,
     /// Profiling accumulators (ns): interp, eq, viterbi, post (deframe+checks), calls.
     pub prof: [u64; 5],
+    /// Separate equalizer / target / detector for the SD audio sector (track start).
+    aux: AuxEq,
+    /// (pos, rate) the last `decode_refined` settled on
+    last_pr: (f64, f64),
+    /// audio-sector training rows also go to the main trainer
+    aux_shares: bool,
+    /// Cold-start attempts rejected so far (see `pipeline::bootstrap_train`).
+    pub boot_rejects: u32,
+    /// Running clean-block fraction and the best design seen (steady-state watchdog).
+    guard: Guard,
 }
+
+/// Equalizer set for the audio sector. The head enters the tape there: the signal is
+/// several dB weaker and its high frequencies more so, so the MMSE solution differs from
+/// the mid-track one. Swapped into `ReadChannel::{design, vit, trainer}` while that sector
+/// is decoded. Until it has its own statistics it follows the main design.
+#[derive(Clone)]
+struct AuxEq {
+    design: EqDesign,
+    vit: Viterbi,
+    trainer: LsTrainer,
+    trained: bool,
+    active: bool,
+}
+
+static DBG_NOAUX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Watchdog against decision-directed drift: at low SNR the adaptive equalizer can slide
+/// into a poor solution mid-stream (it trains on what it decodes). Keep the design that
+/// gave the best running quality; if quality collapses to well below that, go back to it.
+#[derive(Clone, Default)]
+struct Guard {
+    /// exponential average of the clean fraction (per track)
+    ema: f64,
+    n: u64,
+    best: Option<(f64, EqDesign, EqDesign)>,
+    since_revert: u64,
+    pub reverts: u32,
+}
+
+const GUARD_ALPHA: f64 = 0.02;
 
 fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
     let s = syb as u32;
@@ -207,6 +273,24 @@ fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
         SectorKind::Main => (s < 139).then_some(925 * s),
         SectorKind::Iti => None,
     }
+}
+
+/// Whether bit position `b` (relative to the sector's bit 0) is within 40 bits of a sync
+/// block start of sector `kind` (with some slack beyond both ends).
+fn on_sync_grid(kind: SectorKind, b: f64) -> bool {
+    const TOL: f64 = 40.0;
+    let (first, pitch, n) = match kind {
+        SectorKind::Main => (0.0, 925.0, 139.0),
+        SectorKind::Video => {
+            if (b - 0.0).abs() < TOL || (b - 50.0).abs() < TOL {
+                return true; // pre-sync blocks
+            }
+            (100.0, 750.0, 150.0)
+        }
+        _ => return true,
+    };
+    let m = ((b - first) / pitch).round();
+    (-2.0..=n + 1.0).contains(&m) && (b - first - m * pitch).abs() < TOL
 }
 
 fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
@@ -247,12 +331,17 @@ impl ReadChannel {
         let ntaps = 2 * cfg.eq_half + 1;
         let trainer = LsTrainer::new(ntaps, cfg.target_len, cfg.learn_target, epr_target(cfg.target_len));
         let rate = cfg.sps;
+        let aux = AuxEq { design: design.clone(), vit: vit.clone(), trainer: trainer.clone(), trained: false, active: false };
         ReadChannel {
             cfg,
             fmt,
             hd2,
             pat_primary,
             ip: Interpolator::new(),
+            pw: {
+                let c = Interpolator::new().power_weights();
+                [c[0] as f32, 2.0 * c[1] as f32, 2.0 * c[2] as f32, 2.0 * c[3] as f32, 2.0 * c[4] as f32]
+            },
             det_f,
             det_d,
             design,
@@ -262,11 +351,17 @@ impl ReadChannel {
             tracks_seen: 0,
             rate,
             x2: Vec::new(),
+            x2_geom: (0.0, 0.0, 0.0, 0),
+            xe: Vec::new(),
+            xo: Vec::new(),
+            train_rows: Vec::new(),
+            tr: Vec::new(),
+            zb: Vec::new(),
+            train_d: Vec::new(),
             y: Vec::new(),
             bits: Vec::new(),
             relb: Vec::new(),
             mse_acc: (0.0, 0),
-            last_mse: 0.0,
             soft_now: true,
             sector_off: [None; 3],
             force_train: false,
@@ -276,6 +371,40 @@ impl ReadChannel {
             obs_off: [None; 3],
             obs_reset: false,
             prof: [0; 5],
+            aux,
+            last_pr: (0.0, 0.0),
+            aux_shares: true,
+            boot_rejects: 0,
+            guard: Guard::default(),
+        }
+    }
+
+    /// Exchange the main and the audio-sector equalizer sets.
+    fn swap_aux(&mut self) {
+        std::mem::swap(&mut self.design, &mut self.aux.design);
+        std::mem::swap(&mut self.vit, &mut self.aux.vit);
+        std::mem::swap(&mut self.trainer, &mut self.aux.trainer);
+        self.aux.active = !self.aux.active;
+    }
+
+    fn aux_enabled(&self) -> bool {
+        !self.hd2 && !debug_env(&DBG_NOAUX, "DVRF_NOAUX")
+    }
+
+    /// Solve the audio-sector statistics if there are enough.
+    fn solve_aux(&mut self, min: usize) {
+        if self.aux.trainer.count > min {
+            if let Some(d) = self.aux.trainer.solve() {
+                let c = transition_to_nrz(&d.target);
+                if c.len() - 1 != self.aux.vit.memory() {
+                    self.aux.vit = Viterbi::new(&c, self.cfg.soft);
+                } else {
+                    self.aux.vit.set_taps(&c);
+                }
+                self.aux.design = d;
+                self.aux.trained = true;
+            }
+            self.aux.trainer.decay(0.3);
         }
     }
 
@@ -288,8 +417,7 @@ impl ReadChannel {
     /// with the corrected ID returned (the block bytes stay as read).
     fn hd2_id_check(&self, blk: &mut RawSyncBlock) -> IdCheck {
         let code = crate::format::hd2::inner();
-        let mut synd = [0u8; 16];
-        if code.syndromes(&blk.bytes[2..111], &mut synd) {
+        if code.is_valid(&blk.bytes[2..111]) {
             return IdCheck::Ok;
         }
         let mut cw = [0u8; 109];
@@ -331,6 +459,9 @@ impl ReadChannel {
         self.obs_reset = false;
         let mut anchors: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut hits: Vec<SyncHit> = Vec::new();
+        let out0 = out.len();
+        // audio blocks decoded this track: (out index, pos, rate)
+        let mut audio_at: Vec<(usize, f64, f64)> = Vec::new();
         let mut vfit = None;
         for attempt in 0..2 {
             let (vlo, vhi) = match (attempt, self.sector_off[1]) {
@@ -339,18 +470,41 @@ impl ReadChannel {
             };
             hits.clear();
             anchors[1].clear();
-            self.det_f.scan(x, vlo, vhi, self.cfg.sync_thr, min_dist, &mut hits);
+            {
+                let _p = crate::prof::scope(crate::prof::Stage::SyncScan);
+                self.det_f.scan(x, vlo, vhi, self.cfg.sync_thr, min_dist, &mut hits);
+            }
             rep.sync_hits += hits.len();
             hits.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
+            // Probe in score order. The correlator separates true syncs from data only
+            // weakly, so once one anchor is validated, hits off its sync-block grid are
+            // deferred, and only probed if the on-grid ones yield fewer than 4 anchors (a
+            // false first anchor); with 4+ consistent anchors they essentially never
+            // decode, and on HDV each failed probe is a full block decode.
             let mut tries = 0;
-            for h in hits.iter() {
-                if anchors[1].len() >= 8 || tries >= max_tries {
+            let mut deferred: Vec<SyncHit> = Vec::new();
+            for pass in 0..2 {
+                let list: Vec<SyncHit> = if pass == 0 { hits.clone() } else { std::mem::take(&mut deferred) };
+                if pass == 1 && anchors[1].len() >= 4 {
                     break;
                 }
-                tries += 1;
-                if let Some((kind, syb)) = self.probe_id(x, h.pos, sps, false) {
-                    if kind == pk {
-                        anchors[1].push((bitpos(kind, syb).unwrap(), h.pos));
+                for h in list {
+                    if anchors[1].len() >= 8 || tries >= max_tries {
+                        break;
+                    }
+                    if pass == 0 {
+                        if let Some(&(bp0, p0)) = anchors[1].first() {
+                            if !on_sync_grid(pk, bp0 as f64 + (h.pos - p0) / sps) {
+                                deferred.push(h);
+                                continue;
+                            }
+                        }
+                    }
+                    tries += 1;
+                    if let Some((kind, syb)) = self.probe_id(x, h.pos, sps, false) {
+                        if kind == pk {
+                            anchors[1].push((bitpos(kind, syb).unwrap(), h.pos));
+                        }
                     }
                 }
             }
@@ -380,6 +534,7 @@ impl ReadChannel {
                 let span_bits = if kind == SectorKind::Audio { 11_200.0 } else { 1_200.0 };
                 let mut hs = Vec::new();
                 let det = if det_d { &self.det_d } else { &self.det_f };
+                let _p = crate::prof::scope(crate::prof::Stage::SyncScan);
                 det.scan(x, pred - 400.0 * rv, pred + (span_bits + 400.0) * rv, self.cfg.sync_thr, min_dist, &mut hs);
                 rep.sync_hits += hs.len();
                 hs.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
@@ -404,7 +559,7 @@ impl ReadChannel {
             }
         }
 
-        if std::env::var("DVRF_ANCH").is_ok() {
+        if debug_env(&DBG_ANCH, "DVRF_ANCH") {
             eprintln!("off {:?} hits {:?} anchors {} {} {}", self.sector_off, rep.sync_hits, anchors[0].len(), anchors[1].len(), anchors[2].len());
         }
         let t_ids = t_start.elapsed();
@@ -430,6 +585,13 @@ impl ReadChannel {
                 Some(o) if (o - off).abs() < 3000.0 * r => o + 0.3 * (off - o),
                 _ => off,
             });
+            let use_aux = kind == SectorKind::Audio && self.aux_enabled();
+            if use_aux {
+                self.swap_aux();
+            }
+            // the audio set trains on every track (its rows also feed the main trainer;
+            // training it only on the periodic schedule cost 4x the video failures on LP)
+            let training = if use_aux { training || self.trained } else { training };
             let st = match kind {
                 SectorKind::Audio => &mut rep.audio,
                 SectorKind::Video => &mut rep.video,
@@ -476,7 +638,10 @@ impl ReadChannel {
                     let iu = i as usize;
                     if valid[iu] {
                         let pred = p0 + bps[iu] * r + resid;
-                        let hit = det.best_in(x, pred - 2.5 * r, pred + 2.5 * r);
+                        let hit = {
+                            let _p = crate::prof::scope(crate::prof::Stage::SyncScan);
+                            det.best_in(x, pred - 2.5 * r, pred + 2.5 * r)
+                        };
                         if let Some(SyncHit { pos, score }) = hit {
                             if score.abs() > 0.45 {
                                 found[iu] = Some((pos, score.abs()));
@@ -528,10 +693,13 @@ impl ReadChannel {
                     }
                 }
                 let mut blk = self.decode_refined(x, pos, rl, nb, kind, syb, training);
-                if std::env::var("DVRF_LOC").is_ok() && kind == SectorKind::Video && syb >= 150 {
+                if debug_env(&DBG_LOC, "DVRF_LOC") && kind == SectorKind::Video && syb >= 150 {
                     eprintln!("  syb {syb} bp {bp} pred {:.1} pos {:.1} score {:.2} rl {:.5} id {:?} idsyb {} clean {}", p0 + bp * r, pos, score, rl, blk.id_status, blk.id[1], blk.inner_clean);
                 }
                 blk.sync_score = score;
+                if use_aux && nb == 90 {
+                    audio_at.push((out.len(), self.last_pr.0, self.last_pr.1));
+                }
                 if score > 0.0 {
                     stats.found += 1;
                 }
@@ -548,6 +716,12 @@ impl ReadChannel {
                 out.push(blk);
             }
             *st = stats;
+            if use_aux {
+                if training && self.trained {
+                    self.train_audio_from_ecc(x, &out[out0..], out0, &audio_at);
+                }
+                self.swap_aux();
+            }
         }
         let t_dec = t_start.elapsed();
         rep.timing_us = [t_scan.as_micros() as u32, (t_ids - t_scan).as_micros() as u32, (t_dec - t_ids).as_micros() as u32];
@@ -569,6 +743,9 @@ impl ReadChannel {
             }
             self.trainer.decay(0.3);
         }
+        if !self.force_train {
+            self.solve_aux(if self.aux.trained { 30_000 } else { 12_000 });
+        }
         rep
     }
 
@@ -578,6 +755,7 @@ impl ReadChannel {
     /// the per-head track sequence number (drives the periodic-training schedule).
     pub fn read_track_isolated(&mut self, x: &[f32], out: &mut Vec<RawSyncBlock>, seq: usize) -> (TrackReport, TrackDelta) {
         self.trainer.clear();
+        self.aux.trainer.clear();
         self.corrected_trained = 0;
         self.tracks_seen = seq;
         self.defer = true;
@@ -585,11 +763,16 @@ impl ReadChannel {
         self.defer = false;
         let d = TrackDelta {
             trainer: (self.trainer.count > 0).then(|| self.trainer.clone()),
+            trainer_a: (self.aux.trainer.count > 0).then(|| self.aux.trainer.clone()),
             training: self.last_training,
             rate_obs: rep.video_sps,
             off_obs: self.obs_off,
             offs_reset: self.obs_reset,
             corrected_trained: self.corrected_trained,
+            quality: {
+                let st = if self.hd2 { rep.main } else { rep.video };
+                (st.clean as u32, st.expected as u32)
+            },
         };
         (rep, d)
     }
@@ -612,15 +795,24 @@ impl ReadChannel {
         }
         self.corrected_trained += d.corrected_trained;
         self.tracks_seen += 1;
+        self.watch(d.quality);
         if let Some(t) = &d.trainer {
             self.trainer.merge(t);
         }
         if d.training && self.trainer.count > if self.trained { 30_000 } else { 12_000 } {
+            let _p = crate::prof::scope(crate::prof::Stage::Solve);
             if let Some(des) = self.trainer.solve() {
                 self.set_design(des);
                 self.trained = true;
             }
             self.trainer.decay(0.3);
+        }
+        if let Some(t) = &d.trainer_a {
+            self.aux.trainer.merge(t);
+        }
+        {
+            let _p = crate::prof::scope(crate::prof::Stage::Solve);
+            self.solve_aux(if self.aux.trained { 30_000 } else { 12_000 });
         }
     }
 
@@ -629,6 +821,84 @@ impl ReadChannel {
     pub fn load_design(&mut self, d: EqDesign) {
         self.set_design(d);
         self.trained = true;
+    }
+
+    /// Quality of the current channel on some tracks, without changing it: number of
+    /// primary-sector blocks whose ID checks plus (weighted) error-free ones.
+    pub fn score_on(&self, tracks: &[&Vec<f32>]) -> usize {
+        let mut rc = self.clone();
+        rc.force_train = false;
+        rc.trained = true;
+        rc.tracks_seen = 1; // not a training track
+        let mut sc = 0;
+        let mut blocks = Vec::new();
+        for t in tracks {
+            blocks.clear();
+            let r = rc.read_track(t, &mut blocks);
+            let st = if self.hd2 { r.main } else { r.video };
+            sc += st.id_ok + 4 * st.clean + r.audio.clean;
+        }
+        sc
+    }
+
+    /// The untrained start: pass-through equalizer, Lorentzian bootstrap target.
+    pub fn start_design(&self) -> EqDesign {
+        let boot: Vec<f32> = (-3..=3).map(|i| lorentzian(i as f64, self.cfg.pw50) as f32).collect();
+        EqDesign::identity(self.cfg.eq_half, boot)
+    }
+
+    fn watch(&mut self, (clean, expected): (u32, u32)) {
+        if expected == 0 || !self.trained || debug_env(&DBG_NOGUARD, "DVRF_NOGUARD") {
+            return;
+        }
+        let g = &mut self.guard;
+        let q = clean as f64 / expected as f64;
+        g.n += 1;
+        g.since_revert += 1;
+        g.ema = if g.n == 1 { q } else { g.ema + GUARD_ALPHA * (q - g.ema) };
+        if g.n < 50 {
+            return;
+        }
+        if g.best.as_ref().is_none_or(|b| g.ema >= b.0) {
+            g.best = Some((g.ema, self.design.clone(), self.aux.design.clone()));
+            return;
+        }
+        let (bq, bd, ba) = g.best.clone().unwrap();
+        if bq > 0.1 && g.ema < 0.5 * bq && g.since_revert > 150 {
+            g.since_revert = 0;
+            g.reverts += 1;
+            // restart from the earlier design, with fresh statistics (the accumulated ones
+            // describe the bad solution) and the quality estimate reset to that design's
+            g.ema = bq;
+            self.trainer.clear();
+            self.aux.trainer.clear();
+            self.set_design(bd);
+            if self.aux.trained {
+                let c = transition_to_nrz(&ba.target);
+                self.aux.vit = Viterbi::new(&c, self.cfg.soft);
+                self.aux.design = ba;
+            }
+        }
+    }
+
+    /// Design reverts by the drift watchdog (diagnostic).
+    pub fn guard_reverts(&self) -> u32 {
+        self.guard.reverts
+    }
+
+    /// Forget that the channel is trained (the next tracks bootstrap it again).
+    pub fn reject_training(&mut self) {
+        self.trained = false;
+        self.boot_rejects += 1;
+    }
+
+    /// Replace the design (and restart its training statistics).
+    pub fn restart_with(&mut self, d: EqDesign) {
+        self.trainer.clear();
+        self.aux.trainer.clear();
+        self.aux.trained = false;
+        self.trained = false;
+        self.set_design(d);
     }
 
     /// Solve the accumulated training statistics now (end of a forced training pass).
@@ -644,6 +914,7 @@ impl ReadChannel {
             false
         };
         self.trainer.decay(0.3);
+        self.solve_aux(5_000);
         ok
     }
 
@@ -654,12 +925,23 @@ impl ReadChannel {
         } else {
             self.vit.set_taps(&c);
         }
+        if !self.aux.trained && !self.aux.active {
+            self.aux.design = d.clone();
+            self.aux.vit = self.vit.clone();
+        }
         self.design = d;
     }
 
     /// ID-only (two codeword) hard decode of a candidate sync; returns sector and syb if
     /// the ID parity checks.
     fn probe_id(&mut self, x: &[f32], pos: f64, r: f64, subcode: bool) -> Option<(SectorKind, u8)> {
+        let t0 = crate::prof::start();
+        let res = self.probe_id_inner(x, pos, r, subcode);
+        crate::prof::add(if res.is_some() { crate::prof::Stage::ProbeId } else { crate::prof::Stage::ProbeMiss }, t0);
+        res
+    }
+
+    fn probe_id_inner(&mut self, x: &[f32], pos: f64, r: f64, subcode: bool) -> Option<(SectorKind, u8)> {
         if self.hd2 && !subcode {
             // HD2: the ID is protected by the full inner RS code, so decode the whole block
             let soft = std::mem::replace(&mut self.soft_now, false);
@@ -713,7 +995,7 @@ impl ReadChannel {
         };
         let mut ok = hard_ok(&best);
         if !ok && self.trained {
-            let mut best_mse = self.last_mse;
+            let mut best_mse = self.block_mse();
             for _ in 0..3 {
                 let (alpha, beta) = self.timing_estimate();
                 let nbits = (nbytes / 3 * 25) as f64;
@@ -723,8 +1005,9 @@ impl ReadChannel {
                 pos -= alpha * r;
                 r *= 1.0 - beta;
                 let b = self.decode_block(x, pos, r, nbytes, kind, syb, train);
-                if b.inner_clean || self.last_mse < best_mse {
-                    best_mse = self.last_mse;
+                let mse = self.block_mse();
+                if b.inner_clean || mse < best_mse {
+                    best_mse = mse;
                     best = b;
                     bpos = pos;
                     br = r;
@@ -738,6 +1021,7 @@ impl ReadChannel {
             }
         }
         self.soft_now = soft_saved;
+        self.last_pr = (bpos, br);
         if !ok && self.cfg.soft && self.soft_now && (nbytes == 90 || nbytes == 111 || nbytes == 12) {
             // soft output only where the ECC will need erasure information
             best = self.decode_block(x, bpos, br, nbytes, kind, syb, false);
@@ -747,6 +1031,7 @@ impl ReadChannel {
 
     /// LS fit of timing error tau(k) = alpha + beta*k (bits) from the last decoded block.
     fn timing_estimate(&self) -> (f64, f64) {
+        let _p = crate::prof::scope(crate::prof::Stage::TimingEst);
         let n = self.y.len();
         let f = &self.design.target;
         let lc = self.design.target_l() as isize;
@@ -771,10 +1056,16 @@ impl ReadChannel {
         let (mut s11, mut s12, mut s22, mut b1, mut b2) = (0f64, 0f64, 0f64, 0f64, 0f64);
         let lo = kmin + 2 * l + 3;
         let hi = kmin + n as isize - 2 * l - 3;
+        if hi <= lo {
+            return (0.0, 0.0);
+        }
+        // z(k) for k in lo-1 ..= hi, computed once (same arithmetic as the closure)
+        let zs: Vec<f32> = (lo - 1..=hi).map(z).collect();
         for k in lo..hi {
+            let i = (k - lo + 1) as usize;
             let yk = self.y[(k - kmin) as usize] as f64;
-            let zk = z(k) as f64;
-            let dz = 0.5 * (z(k + 1) - z(k - 1)) as f64;
+            let zk = zs[i] as f64;
+            let dz = 0.5 * (zs[i + 1] - zs[i - 1]) as f64;
             let e = yk - zk;
             let kf = k as f64;
             s11 += dz * dz;
@@ -792,6 +1083,47 @@ impl ReadChannel {
         (alpha.clamp(-0.5, 0.5), beta.clamp(-0.002, 0.002))
     }
 
+    /// Residual energy of the last decoded block vs its decisions (timing/quality metric
+    /// for the refinement loop; computed only when needed).
+    fn block_mse(&mut self) -> f32 {
+        let _p = crate::prof::scope(crate::prof::Stage::BlockPost);
+        let n = self.y.len();
+        let l = self.design.target_l() as isize;
+        {
+            // block residual energy vs decisions (timing/quality metric)
+            // same arithmetic as the per-j loop (z summed over q in order, e² summed over j
+            // in order), but z is built tap-outer over contiguous arrays so it vectorizes
+            let f = &self.design.target;
+            let tl = f.len();
+            // valid j: tl+1 <= j < n and 0 <= j - l < n
+            let j0 = (tl + 1).max(l.max(0) as usize);
+            let j1 = n.min((n as isize + l).max(0) as usize);
+            let mut se = 0.0f32;
+            let mut cnt = 0usize;
+            if j1 > j0 {
+                let m = j1 - j0;
+                self.tr.clear();
+                self.tr.extend(self.bits[..n].windows(2).map(|w| w[1] as f32 - w[0] as f32));
+                // tr[jj - 1] = bits[jj] - bits[jj - 1]
+                self.zb.clear();
+                self.zb.resize(m, 0.0);
+                for (q, &fq) in f.iter().enumerate() {
+                    let src = &self.tr[j0 - q - 1..j0 - q - 1 + m];
+                    for (z, &t) in self.zb.iter_mut().zip(src) {
+                        *z += fq * t;
+                    }
+                }
+                let ys = &self.y[(j0 as isize - l) as usize..(j1 as isize - l) as usize];
+                for (&yv, &z) in ys.iter().zip(self.zb.iter()) {
+                    let e = yv - z;
+                    se += e * e;
+                }
+                cnt = m;
+            }
+            se / cnt.max(1) as f32
+        }
+    }
+
     /// Decode a block whose sync bit-0 instant is at sample `pos`, `r` samples/bit.
     #[allow(clippy::too_many_arguments)]
     fn decode_block(&mut self, x: &[f32], pos: f64, r: f64, nbytes: usize, kind: SectorKind, syb_hint: u8, train: bool) -> RawSyncBlock {
@@ -801,24 +1133,88 @@ impl ReadChannel {
         let h = self.design.half();
         let m = 2 * n + 2 * h;
         let tp0 = std::time::Instant::now();
-        self.x2.resize(m, 0.0);
         let start = pos + (kmin as f64 - h as f64 / 2.0) * r;
-        self.ip.resample(x, start, r / 2.0, &mut self.x2);
-        // AGC
-        let ms = self.x2.iter().map(|v| v * v).sum::<f32>() / m as f32;
-        let g = 1.0 / (ms.sqrt() + 1e-12);
-        for v in self.x2.iter_mut() {
-            *v *= g;
-        }
-        let tp1 = std::time::Instant::now();
         self.y.resize(n, 0.0);
-        self.design.apply(&self.x2, h, n, &mut self.y);
+        if debug_env(&DBG_TWOSTEP, "DVRF_TWOSTEP") {
+            let pr = crate::prof::scope(crate::prof::Stage::Resample);
+            self.x2.resize(m, 0.0);
+            self.ip.resample(x, start, r / 2.0, &mut self.x2);
+            // AGC
+            // energy with 16 partial sums (vectorizes; a single f32 chain is latency bound)
+            let ms = {
+                let mut acc = [0f32; 16];
+                let mut it = self.x2.chunks_exact(16);
+                for c in &mut it {
+                    for (a, &v) in acc.iter_mut().zip(c) {
+                        *a += v * v;
+                    }
+                }
+                for (a, &v) in acc.iter_mut().zip(it.remainder()) {
+                    *a += v * v;
+                }
+                acc.iter().sum::<f32>() / m as f32
+            };
+            let g = 1.0 / (ms.sqrt() + 1e-12);
+            self.xe.resize(m / 2, 0.0);
+            self.xo.resize(m / 2, 0.0);
+            for ((p, e), o) in self.x2.chunks_exact_mut(2).zip(self.xe.iter_mut()).zip(self.xo.iter_mut()) {
+                p[0] *= g;
+                p[1] *= g;
+                *e = p[0];
+                *o = p[1];
+            }
+            self.x2_geom = (start, r / 2.0, g, m);
+            drop(pr);
+            let _pr = crate::prof::scope(crate::prof::Stage::Equalize);
+            self.design.apply_eo(&self.xe, &self.xo, n, &mut self.y);
+        } else {
+            let _pr = crate::prof::scope(crate::prof::Stage::Resample);
+            // AGC: mean square of the T/2 samples, predicted from the input autocorrelation
+            // over the span of the T/2 grid (interpolation at uniformly spread phases scales
+            // lag d by `pw[d]`; out-of-range samples count as 0). Cheaper than interpolating.
+            let g = {
+                let lo = start.ceil();
+                let hi = (start + (m - 1) as f64 * r / 2.0).floor();
+                let span = (hi - lo + 1.0).max(1.0);
+                let a = (lo.max(0.0) as usize).min(x.len());
+                let b = ((hi + 1.0).max(0.0) as usize).min(x.len()).max(a);
+                let xs = &x[a..b];
+                let mut ms = 0.0f32;
+                for (d, &c) in self.pw.iter().enumerate() {
+                    if d >= xs.len() {
+                        break;
+                    }
+                    let mut acc = [0f32; 16];
+                    let (u, v) = (&xs[..xs.len() - d], &xs[d..]);
+                    let mut iu = u.chunks_exact(16);
+                    let mut iv = v.chunks_exact(16);
+                    for (cu, cv) in (&mut iu).zip(&mut iv) {
+                        for ((s, &p), &q) in acc.iter_mut().zip(cu).zip(cv) {
+                            *s += p * q;
+                        }
+                    }
+                    for ((s, &p), &q) in acc.iter_mut().zip(iu.remainder()).zip(iv.remainder()) {
+                        *s += p * q;
+                    }
+                    ms += c * acc.iter().sum::<f32>();
+                }
+                1.0 / ((ms / span as f32).max(0.0).sqrt() + 1e-12)
+            };
+            self.x2_geom = (start, r / 2.0, g, 0);
+            // bit k (index 0..n) sits at pos + (kmin + k) * r
+            super::fused::apply_cached(&self.ip, &self.design.w, x, pos + kmin as f64 * r, r, self.design.dc, g, &mut self.y[..n]);
+            // (x2 stays empty: train_on interpolates it on demand)
+            let _ = m;
+        }
+        let tp1 = tp0;
         let tp2 = std::time::Instant::now();
         self.bits.resize(n, 0);
         self.relb.resize(n, 0.0);
         if self.cfg.soft && self.soft_now {
+            let _p = crate::prof::scope(crate::prof::Stage::ViterbiSoft);
             self.vit.detect(&self.y, &mut self.bits, Some(&mut self.relb));
         } else {
+            let _p = crate::prof::scope(crate::prof::Stage::ViterbiHard);
             self.vit.detect(&self.y, &mut self.bits, None);
         }
         let tp3 = std::time::Instant::now();
@@ -826,31 +1222,8 @@ impl ReadChannel {
         self.prof[1] += (tp2 - tp1).as_nanos() as u64;
         self.prof[2] += (tp3 - tp2).as_nanos() as u64;
         self.prof[4] += 1;
+        let pr = crate::prof::scope(crate::prof::Stage::BlockPost);
         let l = self.design.target_l() as isize;
-        {
-            // block residual energy vs decisions (timing/quality metric)
-            let f = &self.design.target;
-            let tl = f.len();
-            let mut se = 0.0f32;
-            let mut cnt = 0usize;
-            for j in (tl + 1)..n {
-                // y index i ↔ causal output at time j = i + l  =>  i = j - l
-                let i = j as isize - l;
-                if i < 0 || i as usize >= n {
-                    continue;
-                }
-                let mut z = 0.0;
-                for (q, fq) in f.iter().enumerate() {
-                    let jj = j - q;
-                    let t = (self.bits[jj] as f32 - self.bits[jj - 1] as f32) as f32;
-                    z += fq * t;
-                }
-                let e = self.y[i as usize] - z;
-                se += e * e;
-                cnt += 1;
-            }
-            self.last_mse = se / cnt.max(1) as f32;
-        }
         // bits[j] = a_{kmin + l + j}
         let j0 = (-2 - kmin - l) as usize;
         let mut blk = RawSyncBlock {
@@ -903,9 +1276,8 @@ impl ReadChannel {
                 blk.id_status = IdStatus::Inferred;
             }
         }
-        let mut synd = [0u8; 16];
         blk.inner_clean = match nbytes {
-            90 => ecc::RsCode::dv_inner().syndromes(&blk.bytes[5..90], &mut synd),
+            90 => ecc::RsCode::dv_inner().is_valid(&blk.bytes[5..90]),
             111 => blk.id_status == IdStatus::Ok,
             12 => {
                 let mut b = [0u8; 7];
@@ -915,9 +1287,10 @@ impl ReadChannel {
             _ => blk.id_status == IdStatus::Ok,
         };
         self.prof[3] += tp3.elapsed().as_nanos() as u64;
+        drop(pr);
         if train && nbytes == 111 && blk.id_status != IdStatus::Inferred {
             if blk.inner_clean || self.cfg.train_dd_all {
-                self.train_on(n, kmin, l);
+                self.train_on(x, n, kmin, l);
             } else if self.cfg.train_corrected {
                 let mut cw = [0u8; 109];
                 cw.copy_from_slice(&blk.bytes[2..111]);
@@ -926,17 +1299,17 @@ impl ReadChannel {
                         let mut fixed = blk.bytes;
                         fixed[2..111].copy_from_slice(&cw);
                         self.reencode_bits(j0, &fixed, 111, kind);
-                        self.train_on(n, kmin, l);
+                        self.train_on(x, n, kmin, l);
                         self.corrected_trained += 1;
                     }
                 }
             }
         } else if train && nbytes == 12 && self.hd2 && blk.inner_clean && blk.id_status == IdStatus::Ok {
             // HD2 bootstrap: the main sync is not yet trusted, so learn from the subcode sector
-            self.train_on(n, kmin, l);
+            self.train_on(x, n, kmin, l);
         } else if train && blk.id_status == IdStatus::Ok && nbytes == 90 {
             if blk.inner_clean || self.cfg.train_dd_all {
-                self.train_on(n, kmin, l);
+                self.train_on(x, n, kmin, l);
             } else if self.cfg.train_corrected {
                 // decision-directed training on ECC-corrected data: rebuild the exact NRZ
                 // sequence from the corrected bytes (sync from the pattern, 24/25 extra bits
@@ -948,7 +1321,7 @@ impl ReadChannel {
                         let mut fixed = blk.bytes;
                         fixed[5..90].copy_from_slice(&cw);
                         self.reencode_bits(j0, &fixed, 90, kind);
-                        self.train_on(n, kmin, l);
+                        self.train_on(x, n, kmin, l);
                         self.corrected_trained += 1;
                     }
                 }
@@ -957,17 +1330,74 @@ impl ReadChannel {
         blk
     }
 
+    /// Product-decode the audio sector of this track and train (the audio equalizer, which
+    /// is swapped in) on rows that only the ECC recovered: those are the weakest blocks, at
+    /// the head's entry into the tape, and the ones the equalizer most needs to learn.
+    fn train_audio_from_ecc(&mut self, x: &[f32], blocks: &[RawSyncBlock], base: usize, at: &[(usize, f64, f64)]) {
+        use crate::track::{DecodeOptions, RowStatus, Sector};
+        let mut sec = Sector::new(2, 14);
+        for b in blocks.iter().filter(|b| b.kind == SectorKind::Audio) {
+            sec.insert(b);
+        }
+        let before: Vec<RowStatus> = sec.status.clone();
+        if before.iter().filter(|s| **s == RowStatus::Clean).count() == 14 {
+            return;
+        }
+        sec.decode(ecc::RsCode::dv_audio_outer(), &DecodeOptions::default());
+        // ID0 per half (the high nibble differs between syb 2..10 and 11..15)
+        let mut id0 = [None; 2];
+        for b in blocks.iter().filter(|b| b.kind == SectorKind::Audio && b.id_status == IdStatus::Ok && (2..=15).contains(&b.syb)) {
+            id0[(b.syb > 10) as usize].get_or_insert(b.id[0]);
+        }
+        let kmin = -LEAD;
+        let nbits = (90 / 3 * 25) as isize;
+        let n = (nbits + 2 * LEAD) as usize;
+        for &(oi, pos, r) in at {
+            let b = &blocks[oi - base];
+            if !(2..=15).contains(&b.syb) {
+                continue;
+            }
+            let row = (b.syb - 2) as usize;
+            // only rows the inner decoder could not train on (clean / <= 3 hard corrections
+            // are trained in decode_block already)
+            let st = sec.status[row];
+            if !st.good() || b.inner_clean || matches!(st, RowStatus::InnerCorrected(c) if c <= 3 && before[row] != RowStatus::Failed) {
+                continue;
+            }
+            let id = if b.id_status == IdStatus::Ok {
+                [b.id[0], b.id[1], b.id[2]]
+            } else if let Some(i0) = id0[(b.syb > 10) as usize] {
+                [i0, b.syb, ecc::id_parity(i0, b.syb)]
+            } else {
+                continue;
+            };
+            let soft = std::mem::replace(&mut self.soft_now, false);
+            let _ = self.decode_block(x, pos, r, 90, SectorKind::Audio, b.syb, false);
+            self.soft_now = soft;
+            let mut fixed = [0u8; 111];
+            fixed[2..5].copy_from_slice(&id);
+            fixed[5..90].copy_from_slice(&sec.data[row]);
+            let l = self.design.target_l() as isize;
+            let j0 = (-2 - kmin - l) as usize;
+            self.reencode_bits(j0, &fixed, 90, SectorKind::Audio);
+            self.train_on(x, n, kmin, l);
+            self.corrected_trained += 1;
+        }
+    }
+
     /// Overwrite `self.bits` (from index `j0`, laid out as for `deframe`) with the NRZ
     /// sequence that encodes `bytes` (de-randomized, positions 2..nbytes), keeping the
     /// detected sync polarity and 24/25 extra bits.
     fn reencode_bits(&mut self, j0: usize, bytes: &[u8; 111], nbytes: usize, kind: SectorKind) {
-        let a = &mut self.bits[j0..];
-        // d_k = a_k ^ a_{k-2}, k relative to the sync start; a[k + 2] holds a_k
+        // d_k = a_k ^ a_{k-2}, k relative to the sync start; bits[j0 + k + 2] holds a_k
         let ncw = nbytes / 3;
         let nbits = ncw * 25;
         let mut d = vec![0u8; nbits];
-        for k in 0..nbits {
-            d[k] = a[k + 2] ^ a[k];
+        {
+            let a = &self.bits[j0..];
+            for k in 0..nbits {
+                d[k] = a[k + 2] ^ a[k];
+            }
         }
         let mut raw = *bytes;
         crate::format::randomizer::apply_from_pos2(&mut raw[2..nbytes]);
@@ -985,55 +1415,125 @@ impl ReadChannel {
         }
         // sync: take the pattern with the detected polarity
         let pat = if kind == SectorKind::Main { self.pat_primary } else { crate::format::SYNC_F };
-        let agree = (0..17).filter(|&i| a[i + 2] == pat.bit(i)).count();
+        let agree = (0..17).filter(|&i| self.bits[j0 + i + 2] == pat.bit(i)).count();
         let inv = agree < 9;
         for i in 0..17 {
-            a[i + 2] = pat.bit(i) ^ inv as u8;
+            self.bits[j0 + i + 2] = pat.bit(i) ^ inv as u8;
         }
-        for k in 17..nbits {
-            a[k + 2] = a[k] ^ d[k];
+        // The extra (25th) bit of each word is the recorder's free choice (pilot control):
+        // it is not determined by the data, and a wrong value inverts every later bit of its
+        // parity class. The detected value is usually right (detector errors are local in
+        // d), but not in weak blocks; so pick, per word, the value whose bit sequence best
+        // explains the equalized samples (residual over the word).
+        let f = &self.design.target;
+        let tl = f.len();
+        let ny = self.y.len();
+        let mut k = 17;
+        while k < nbits {
+            let end = if k % 25 == 0 { k + 25 } else { (k / 25 + 1) * 25 }.min(nbits);
+            // (HD2 only trains on blocks with <= 5 corrected symbols, where the detected
+            // value is reliable; re-choosing there measurably hurt on the HDV test capture)
+            if k % 25 == 0 && k >= 25 && kind != SectorKind::Main {
+                let mut best = (f32::INFINITY, d[k]);
+                for e in [d[k], d[k] ^ 1] {
+                    let b = &mut self.bits;
+                    for jj in k..end {
+                        let dv = if jj == k { e } else { d[jj] };
+                        b[j0 + jj + 2] = b[j0 + jj] ^ dv;
+                    }
+                    // y[i] = sum_q f[q] (bits[i-q] - bits[i-q-1]) (same indexing as block_mse)
+                    let (i0, i1) = (j0 + k + 2, (j0 + end + 2).min(ny));
+                    let mut se = 0.0f32;
+                    for i in i0.max(tl + 1)..i1 {
+                        let mut z = 0.0f32;
+                        for (q, &fq) in f.iter().enumerate() {
+                            z += fq * (b[i - q] as f32 - b[i - q - 1] as f32);
+                        }
+                        let ev = self.y[i] - z;
+                        se += ev * ev;
+                    }
+                    if se < best.0 {
+                        best = (se, e);
+                    }
+                }
+                d[k] = best.1;
+            }
+            for jj in k..end {
+                self.bits[j0 + jj + 2] = self.bits[j0 + jj] ^ d[jj];
+            }
+            k = end;
         }
     }
 
     /// Add the just-decoded block (decisions assumed correct) to the LS trainer.
-    fn train_on(&mut self, n: usize, kmin: isize, l: isize) {
+    fn train_on(&mut self, x: &[f32], n: usize, kmin: isize, l: isize) {
+        let _p = crate::prof::scope(crate::prof::Stage::Train);
         let h = self.design.half();
+        let (start, step, g, m) = self.x2_geom;
+        let need = 2 * n + 2 * h;
+        if m != need {
+            // fused path: interpolate the T/2 samples of this block now (after AGC)
+            self.x2.resize(need, 0.0);
+            self.ip.resample(x, start, step, &mut self.x2);
+            for v in self.x2.iter_mut() {
+                *v *= g;
+            }
+            self.x2_geom.3 = need;
+        }
         let tl = self.cfg.target_len as isize;
         let tlh = (tl - 1) / 2;
-        // a_k = bits[k - kmin - l]; valid k in [kmin+l, kmin+l+n)
-        let a = |k: isize| -> f32 {
-            let j = k - kmin - l;
-            2.0 * self.bits[j as usize] as f32 - 1.0
-        };
+        // a_k = bits[k - kmin - l]; valid k in [kmin+l, kmin+l+n). Transition
+        // t_k = (a_k - a_{k-1}) / 2 = bits[j] - bits[j-1] (exact), j = k - kmin - l,
+        // stored as tr[j] (tr[0] unused).
+        self.tr.clear();
+        self.tr.push(0.0);
+        self.tr.extend(self.bits[..n].windows(2).map(|w| w[1] as f32 - w[0] as f32));
+        let t = |k: isize| -> f32 { self.tr[(k - kmin - l) as usize] };
         let mut tv = [0f32; 15];
         let ntaps = 2 * h + 1;
-        let mut se = 0.0f64;
-        let mut cnt = 0usize;
+        let batched = self.trainer.batched();
         let lo = kmin + l + tlh + 2;
         let hi = kmin + l + n as isize - tlh - 1;
-        let mut k = lo;
-        while k < hi {
+        let stride = if self.trained { 3 } else { 1 };
+        let nrows = if hi > lo { ((hi - lo) as usize).div_ceil(stride) } else { 0 };
+        if batched {
+            self.train_rows.resize(nrows, [0.0; ROW]);
+            self.train_d.resize(nrows, 0.0);
+        }
+        let lc = self.design.target_l() as isize;
+        let f = &self.design.target;
+        let mut se = 0.0f64;
+        for r in 0..nrows {
+            let k = lo + (r * stride) as isize;
             for i in 0..tl {
-                let kk = k + tlh - i;
-                tv[i as usize] = (a(kk) - a(kk - 1)) * 0.5;
+                tv[i as usize] = t(k + tlh - i);
             }
             let c = 2 * (k - kmin) as usize + h; // center index in x2 for bit k
             let xs = &self.x2[c - h..c - h + ntaps];
-            // track current MSE vs current design
+            // track current MSE vs current design (same terms and order as before)
             let yk = self.y[(k - kmin) as usize];
-            let lc = self.design.target_l() as isize;
             let mut z = 0.0f32;
-            for (i, f) in self.design.target.iter().enumerate() {
+            for (i, fi) in f.iter().enumerate() {
                 let kk = k + lc - i as isize;
                 if kk - 1 >= kmin + l && kk < kmin + l + n as isize {
-                    z += f * (a(kk) - a(kk - 1)) * 0.5;
+                    z += fi * t(kk);
                 }
             }
             se += ((yk - z) as f64).powi(2);
-            cnt += 1;
-            let (xs_v, t_v) = (xs.to_vec(), tv[..tl as usize].to_vec());
-            self.trainer.add(&xs_v, &t_v);
-            k += if self.trained { 3 } else { 1 };
+            if batched {
+                self.train_d[r] = self.trainer.fill_row(xs, &tv[..tl as usize], &mut self.train_rows[r]);
+            } else {
+                self.trainer.add(xs, &tv[..tl as usize]);
+            }
+        }
+        let cnt = nrows;
+        if batched {
+            let _p = crate::prof::scope(crate::prof::Stage::TrainAcc);
+            self.trainer.add_rows(&self.train_rows, &self.train_d);
+            if self.aux.active && self.aux_shares {
+                // audio rows also keep training the main equalizer (as before the split)
+                self.aux.trainer.add_rows(&self.train_rows, &self.train_d);
+            }
         }
         self.mse_acc.0 += se;
         self.mse_acc.1 += cnt;

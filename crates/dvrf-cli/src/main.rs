@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -34,6 +34,13 @@ struct Args {
     eq_save: Option<PathBuf>,
 }
 
+impl Args {
+    /// ECC options (shared by the decoder and the DV assembler).
+    fn ecc(&self) -> dvrf_core::track::DecodeOptions {
+        dvrf_core::track::DecodeOptions { inner_erasure_trials: !self.no_chase, soft_outer: !self.no_soft_outer, ..Default::default() }
+    }
+}
+
 fn usage() -> ! {
     eprintln!("usage: dvrf analyze|decode <input> [-o base] [--fs HZ] [--format s16|u8|s8|f32] [--pal] [--hdv|--hdv50] [--hysteresis N] [--tracks N] [--skip SEC] [--eq-init F] [--eq-save F] [-j THREADS] [-v]");
     std::process::exit(2)
@@ -58,7 +65,7 @@ fn parse() -> (String, Args) {
     let mut no_soft_outer = false;
     let mut eq_init = None;
     let mut eq_save = None;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(24);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--fs" => fs = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
@@ -103,7 +110,7 @@ fn main() {
         "decode" => {
             // `-o` may carry an extension; the base gets `_NNNN.<ext>` appended per segment.
             let base = args.output.clone().unwrap_or_else(|| args.input.clone()).with_extension("");
-            analyze(&args, Some(OutPlan { base, next: Rc::new(Cell::new(0)) }))
+            analyze(&args, Some(OutPlan { base, next: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) }))
         }
         _ => usage(),
     }
@@ -341,6 +348,8 @@ fn print_hd2_totals(t: &Hd2Totals) {
 /// Per-segment SD output: assembler + optional .dv writer.
 struct SdOut {
     asm: dvrf_core::assemble::TapeAssembler,
+    /// options the decoder's tracks were decoded with (lets the assembler reuse them)
+    ecc: dvrf_core::track::DecodeOptions,
     writer: Option<dvrf_io::dv::DvWriter<LazyFile>>,
     path: Option<Rc<RefCell<Option<PathBuf>>>>,
     seg: u32,
@@ -350,7 +359,7 @@ struct SdOut {
 }
 
 impl SdOut {
-    fn new(system: System, plan: Option<&OutPlan>, seg: u32) -> Self {
+    fn new(system: System, plan: Option<&OutPlan>, seg: u32, ecc: dvrf_core::track::DecodeOptions) -> Self {
         let (writer, path) = match plan {
             Some(_) => {
                 let (lf, path) = LazyFile::new(plan, "dv");
@@ -360,7 +369,8 @@ impl SdOut {
         };
         SdOut {
             seg,
-            asm: dvrf_core::assemble::TapeAssembler::new(system, dvrf_core::track::DecodeOptions::default()),
+            asm: dvrf_core::assemble::TapeAssembler::new(system, ecc.clone()),
+            ecc,
             writer,
             path,
             system,
@@ -392,7 +402,7 @@ impl SdOut {
 
     fn push(&mut self, o: TrackOutput) {
         let mut fr = Vec::new();
-        self.asm.push_pass(o.blocks, &o.track, &mut fr);
+        self.asm.push_decoded_pass(o.blocks, o.track, &self.ecc, &mut fr);
         for f in fr {
             let first = self.frame_bad[0] == 0;
             self.write_frame(f.tracks, first);
@@ -427,7 +437,7 @@ impl SdOut {
 #[derive(Clone)]
 struct OutPlan {
     base: PathBuf,
-    next: Rc<Cell<u32>>,
+    next: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// File that is only created (and numbered) when the first byte is written.
@@ -452,8 +462,7 @@ impl Write for LazyFile {
         }
         if let Some(plan) = &self.plan {
             if self.file.is_none() {
-                let n = plan.next.get() + 1;
-                plan.next.set(n);
+                let n = plan.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let mut name = plan.base.clone().into_os_string();
                 name.push(format!("_{n:04}.{}", self.ext));
                 let p = PathBuf::from(name);
@@ -627,7 +636,9 @@ fn bcd(v: u8) -> u32 {
 }
 
 impl TcInfo {
-    fn scan(&mut self, idx: u64, sub: &[Option<[u8; 7]>; 12]) {
+    /// `drop_frame_bit`: PC1 bit 6 is the drop-frame flag (525/60); in 625/50 it is the
+    /// colour-frame flag instead.
+    fn scan(&mut self, idx: u64, sub: &[Option<[u8; 7]>; 12], drop_frame_bit: bool) {
         for p in sub.iter().flatten() {
             let d = &p[2..7]; // PC0..PC4
             match d[0] {
@@ -637,7 +648,7 @@ impl TcInfo {
                         bcd(d[4] & 0x3F),
                         bcd(d[3] & 0x7F),
                         bcd(d[2] & 0x7F),
-                        if d[1] & 0x40 != 0 { ';' } else { ':' },
+                        if drop_frame_bit && d[1] & 0x40 != 0 { ';' } else { ':' },
                         bcd(d[1] & 0x3F)
                     );
                     if self.first_tc.is_none() {
@@ -696,7 +707,7 @@ impl SegOut {
     fn start(o: &TrackOutput, plan: Option<&OutPlan>, a: &Args) -> SegOut {
         let fmt = o.active_format;
         match fmt.kind() {
-            Some(dvrf_core::detect::Kind::Sd) => SegOut::Sd(SdOut::new(fmt.sd_system().unwrap_or(a.system), plan, o.segment)),
+            Some(dvrf_core::detect::Kind::Sd) => SegOut::Sd(SdOut::new(fmt.sd_system().unwrap_or(a.system), plan, o.segment, a.ecc())),
             Some(dvrf_core::detect::Kind::Hd2) => SegOut::Hd2(Hd2Out::new(fmt, plan)),
             Some(dvrf_core::detect::Kind::Hd1) => {
                 eprintln!("warning: segment {} is {}: no payload decoder yet, skipping (nothing written)", o.segment, fmt.name());
@@ -727,8 +738,7 @@ fn analyze(a: &Args, plan: Option<OutPlan>) {
     };
     cfg.detect.hysteresis = a.hysteresis;
     cfg.threads = a.threads;
-    cfg.ecc.inner_erasure_trials = !a.no_chase;
-    cfg.ecc.soft_outer = !a.no_soft_outer;
+    cfg.ecc = a.ecc();
     let mut dec = Decoder::new(cfg);
     if let Some(p) = &a.eq_init {
         let txt = std::fs::read_to_string(p).expect("read --eq-init");
@@ -737,100 +747,165 @@ fn analyze(a: &Args, plan: Option<OutPlan>) {
     }
     let mut src = RawFileSource::open(&a.input, a.fmt).expect("open input");
     src.seek_sample((a.skip_s * a.fs) as u64).unwrap();
-    let mut chunk = vec![0f32; 1 << 20];
+    // file reading + sample conversion on its own thread (prefetching a few chunks)
+    let (ctx, crx) = std::sync::mpsc::sync_channel::<(Vec<i16>, u128)>(4);
+    // used buffers coming back from the decoder
+    let (btx, brx) = std::sync::mpsc::channel::<Vec<i16>>();
+    let reader = std::thread::spawn(move || {
+        loop {
+            let tr = Instant::now();
+            let mut chunk = brx.try_recv().unwrap_or_default();
+            chunk.resize(1 << 20, 0);
+            let n = src.read_i16(&mut chunk).expect("read input");
+            chunk.truncate(n);
+            let t = tr.elapsed().as_nanos();
+            if ctx.send((chunk, t)).is_err() || n == 0 {
+                break;
+            }
+        }
+    });
     let mut outs = Vec::new();
-    let mut t = Totals::default();
-    let mut t2 = Hd2Totals::default();
-    let mut dump = std::env::var("DVRF_DUMP").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("create dump")));
-    let mut cur: Option<(u32, SegOut)> = None;
-    let mut agg = Hd2Agg::default();
-    let mut tcs = TcInfo::default();
-    let mut segs: Vec<SegInfo> = Vec::new();
     let t0 = Instant::now();
     let mut samples = 0u64;
     let mut t_read = 0u64 as u128;
-    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-    'outer: loop {
-        let tr = Instant::now();
-        let n = src.read(&mut chunk).unwrap();
-        t_read += tr.elapsed().as_nanos();
-        if let Some(snr) = a.snr_db {
-            // white Gaussian noise relative to the chunk's AC RMS (simulates a worse tape)
-            let c = &mut chunk[..n];
-            let mean = c.iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
-            let rms = (c.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n.max(1) as f64).sqrt();
-            let sigma = (rms * 10f64.powf(-snr / 20.0)) as f32;
-            for v in c.iter_mut() {
-                *v += sigma * gauss(&mut rng);
-            }
-        }
-        if n == 0 {
-            dec.finish(&mut outs);
-        } else {
-            dec.push(&chunk[..n], &mut outs);
-        }
-        samples += n as u64;
-        for o in outs.drain(..) {
-            let te = Instant::now();
-            let tsec = |s: u64| s as f64 / a.fs + a.skip_s;
-            if let Some((from, to)) = o.format_change {
-                println!("== segment {} starts at track {} @{:.4}s: {} -> {}", o.segment, o.index, tsec(o.span.start), from.name(), to.name());
-                if let Some(s) = segs.last_mut() {
-                    let _ = s;
+    // --snr noise generator; `DVRF_SNR_SEED` picks another noise realization (A/B tests)
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ std::env::var("DVRF_SNR_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    // The per-track output work (DV assembly, HDV outer decode + TS mux, file writing,
+    // statistics) runs on its own thread. HDV rate reports flow back with a fixed lag: the
+    // reports caused by the outputs of push k are applied before push k + 2, independent of
+    // timing, so results stay deterministic.
+    enum OutMsg {
+        Track(Box<TrackOutput>),
+        Barrier,
+    }
+    let (otx, orx) = std::sync::mpsc::channel::<OutMsg>();
+    let (rtx, rrx) = std::sync::mpsc::channel::<Vec<System>>();
+    let (t, t2, agg, tcs, segs) = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let mut t = Totals::default();
+            let mut t2 = Hd2Totals::default();
+            let mut dump = std::env::var("DVRF_DUMP").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("create dump")));
+            let mut cur: Option<(u32, SegOut)> = None;
+            let mut agg = Hd2Agg::default();
+            let mut tcs = TcInfo::default();
+            let mut segs: Vec<SegInfo> = Vec::new();
+            let mut rates = Vec::new();
+            while let Ok(m) = orx.recv() {
+                let o = match m {
+                    OutMsg::Barrier => {
+                        if rtx.send(std::mem::take(&mut rates)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    OutMsg::Track(o) => *o,
+                };
+                let te = Instant::now();
+                let tsec = |s: u64| s as f64 / a.fs + a.skip_s;
+                if let Some((from, to)) = o.format_change {
+                    println!("== segment {} starts at track {} @{:.4}s: {} -> {}", o.segment, o.index, tsec(o.span.start), from.name(), to.name());
                 }
-            }
-            if segs.last().is_none_or(|s| s.segment != o.segment) {
-                segs.push(SegInfo { segment: o.segment, fmt: o.active_format, first: o.index, last: o.index, t0: tsec(o.span.start), t1: tsec(o.span.end), tracks: 0, junk: 0 });
-            }
-            {
-                let s = segs.last_mut().unwrap();
-                s.last = o.index;
-                s.t1 = tsec(o.span.end);
-                s.tracks += 1;
-                if o.detected_format == DetectedFormat::Unknown {
-                    s.junk += 1;
+                if segs.last().is_none_or(|s| s.segment != o.segment) {
+                    segs.push(SegInfo { segment: o.segment, fmt: o.active_format, first: o.index, last: o.index, t0: tsec(o.span.start), t1: tsec(o.span.end), tracks: 0, junk: 0 });
                 }
-            }
-            if o.hd2.is_some() {
-                account_hd2(&mut t2, &o, a);
-            } else {
-                account(&mut t, &o, a);
-            }
-            if let Some(w) = dump.as_mut() {
-                dump_track(w, &o);
-            }
-            if o.format_change.is_some() || cur.is_none() {
-                if let Some((seg, prev)) = cur.take() {
-                    prev.finish(seg, &mut agg);
+                {
+                    let s = segs.last_mut().unwrap();
+                    s.last = o.index;
+                    s.t1 = tsec(o.span.end);
+                    s.tracks += 1;
+                    if o.detected_format == DetectedFormat::Unknown {
+                        s.junk += 1;
+                    }
                 }
-                cur = Some((o.segment, SegOut::start(&o, plan.as_ref(), a)));
-            }
-            if o.detected_format != DetectedFormat::Unknown {
-                tcs.scan(o.index, o.hd2.as_ref().map(|h| &h.subcode).unwrap_or(&o.track.subcode));
-            }
-            match &mut cur.as_mut().unwrap().1 {
-                SegOut::Skip => {}
-                SegOut::Sd(s) => s.push(o),
-                SegOut::Hd2(h) => {
-                    if let Some(hd) = o.hd2.as_ref() {
-                        if let Some(r) = h.push(hd) {
-                            dec.report_hd2_rate(r);
+                if o.hd2.is_some() {
+                    account_hd2(&mut t2, &o, a);
+                } else {
+                    account(&mut t, &o, a);
+                }
+                if let Some(w) = dump.as_mut() {
+                    dump_track(w, &o);
+                }
+                if o.format_change.is_some() || cur.is_none() {
+                    if let Some((seg, prev)) = cur.take() {
+                        prev.finish(seg, &mut agg);
+                    }
+                    cur = Some((o.segment, SegOut::start(&o, plan.as_ref(), a)));
+                }
+                if o.detected_format != DetectedFormat::Unknown {
+                    let df = o.detected_format.system() != Some(dvrf_core::format::System::Sd625_50);
+                    tcs.scan(o.index, o.hd2.as_ref().map(|h| &h.subcode).unwrap_or(&o.track.subcode), df);
+                }
+                match &mut cur.as_mut().unwrap().1 {
+                    SegOut::Skip => {}
+                    SegOut::Sd(s) => s.push(o),
+                    SegOut::Hd2(h) => {
+                        if let Some(hd) = o.hd2.as_ref() {
+                            if let Some(r) = h.push(hd) {
+                                rates.push(r);
+                            }
                         }
                     }
                 }
+                t.tm[3] += te.elapsed().as_micros() as u64;
             }
-            t.tm[3] += te.elapsed().as_micros() as u64;
-            if t.tracks + t2.tracks >= a.max_tracks {
-                break 'outer;
+            if let Some((seg, s)) = cur.take() {
+                s.finish(seg, &mut agg);
+            }
+            (t, t2, agg, tcs, segs)
+        });
+        let mut sent = 0usize;
+        let mut barriers = 0usize;
+        loop {
+            let (mut chunk, tr) = crx.recv().unwrap_or_default();
+            t_read += tr;
+            let n = chunk.len();
+            if let Some(snr) = a.snr_db {
+                // white Gaussian noise relative to the chunk's AC RMS (simulates a worse tape)
+                let c = &mut chunk[..n];
+                let mean = c.iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
+                let rms = (c.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n.max(1) as f64).sqrt();
+                let sigma = (rms * 10f64.powf(-snr / 20.0)) as f32;
+                for v in c.iter_mut() {
+                    *v = (*v as f32 + sigma * gauss(&mut rng)).round().clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+            // apply the rate reports of all pushes but the latest one
+            while barriers > 1 {
+                for r in rrx.recv().expect("output thread died") {
+                    dec.report_hd2_rate(r);
+                }
+                barriers -= 1;
+            }
+            if n == 0 {
+                dec.finish(&mut outs);
+            } else {
+                dec.push_owned(chunk, &mut outs);
+            }
+            samples += n as u64;
+            while let Some(b) = dec.take_spare() {
+                let _ = btx.send(b);
+            }
+            let mut stop = n == 0;
+            for o in outs.drain(..) {
+                if sent >= a.max_tracks {
+                    stop = true;
+                    break;
+                }
+                otx.send(OutMsg::Track(Box::new(o))).expect("output thread died");
+                sent += 1;
+            }
+            otx.send(OutMsg::Barrier).expect("output thread died");
+            barriers += 1;
+            if stop || sent >= a.max_tracks {
+                break;
             }
         }
-        if n == 0 {
-            break;
-        }
-    }
-    if let Some((seg, s)) = cur.take() {
-        s.finish(seg, &mut agg);
-    }
+        drop(otx);
+        worker.join().expect("output thread panicked")
+    });
+
+    drop(crx);
+    let _ = reader.join();
     let el = t0.elapsed().as_secs_f64();
     let sig = samples as f64 / a.fs;
     println!("segments: {}", segs.len());
@@ -854,8 +929,13 @@ fn analyze(a: &Args, plan: Option<OutPlan>) {
     tcs.print();
     if t2.tracks > 0 && t.tracks == 0 {
         println!("time {:.2}s for {:.2}s of signal ({:.2}x realtime)", el, sig, sig / el);
+        if dvrf_core::prof::enabled() {
+            print!("profile (summed over threads):
+{}", dvrf_core::prof::report());
+            println!("output stage (main thread) {} ms, read+convert {:.0} ms, push {} ms", t.tm[3] / 1000, t_read as f64 / 1e6, (dec.prof[0] + dec.prof[1] + dec.prof[2]) / 1_000_000);
+        }
         for (h, rc) in dec.read_channels().iter().enumerate() {
-            println!("head {h} target {:?} | blocks trained after correction: {}", rc.design().target, rc.corrected_trained);
+            println!("head {h} target {:?} | blocks trained after correction: {} | drift reverts {}", rc.design().target, rc.corrected_trained, rc.guard_reverts());
         }
         if let Some(p) = &a.eq_save {
             std::fs::write(p, dec.read_channel().design().to_text()).expect("write --eq-save");
@@ -893,9 +973,14 @@ fn analyze(a: &Args, plan: Option<OutPlan>) {
         pf[2] / nt / 1000,
         pf[3] / nt / 1000
     );
+    if dvrf_core::prof::enabled() {
+        print!("profile (summed over threads):
+{}", dvrf_core::prof::report());
+        println!("output stage (main thread) {} ms", t.tm[3] / 1000);
+    }
     println!("front end: read+convert {:.0} ms, hpf {} ms, segment {} ms, dispatch/inline {} ms", t_read as f64 / 1e6, dec.prof[0] / 1_000_000, dec.prof[1] / 1_000_000, dec.prof[2] / 1_000_000);
     for (h, rc) in dec.read_channels().iter().enumerate() {
-        println!("head {h} target {:?} | blocks trained after correction: {}", rc.design().target, rc.corrected_trained);
+        println!("head {h} target {:?} | blocks trained after correction: {} | drift reverts {}", rc.design().target, rc.corrected_trained, rc.guard_reverts());
     }
     if let Some(p) = &a.eq_save {
         std::fs::write(p, dec.read_channel().design().to_text()).expect("write --eq-save");

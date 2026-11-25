@@ -8,9 +8,14 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [profile.release]
+debug = false
+lto = "fat"
+codegen-units = 1
+
+# release + line tables, for profilers: cargo build --profile profiling
+[profile.profiling]
+inherits = "release"
 debug = 1
-lto = "thin"
-codegen-units = 4
 
 [profile.dev]
 opt-level = 1

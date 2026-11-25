@@ -28,7 +28,9 @@ pub struct AssembledFrame {
 
 pub struct TapeAssembler {
     tpf: u32,
-    pending: BTreeMap<u32, Vec<RawSyncBlock>>,
+    /// blocks per absolute track, plus the already decoded track when all of them come from
+    /// one pass that was decoded with the same options (the common case: no re-decode needed)
+    pending: BTreeMap<u32, (Vec<RawSyncBlock>, Option<DecodedTrack>)>,
     last_pass: Option<u32>,
     offset_votes: [u32; 12],
     horizon: u32,
@@ -85,6 +87,19 @@ impl TapeAssembler {
 
     /// Feed the raw blocks of one head pass (plus its decoded track for the subcode ABST).
     pub fn push_pass(&mut self, blocks: Vec<RawSyncBlock>, pass: &DecodedTrack, out: &mut Vec<AssembledFrame>) {
+        self.push_pass_inner(blocks, pass.abs_track, pass.track_pair, None, out)
+    }
+
+    /// Like [`Self::push_pass`], with `pass` = `DecodedTrack::from_blocks(&blocks)` already
+    /// decoded with `opts`. If all blocks land on one track that has no other data and `opts`
+    /// equals the assembler's options, that decode is reused instead of repeated.
+    pub fn push_decoded_pass(&mut self, blocks: Vec<RawSyncBlock>, pass: DecodedTrack, opts: &DecodeOptions, out: &mut Vec<AssembledFrame>) {
+        let (abst, trp) = (pass.abs_track, pass.track_pair);
+        let reuse = (*opts == self.opts).then_some(pass);
+        self.push_pass_inner(blocks, abst, trp, reuse, out)
+    }
+
+    fn push_pass_inner(&mut self, blocks: Vec<RawSyncBlock>, pass_abs: Option<u32>, pass_pair: Option<u8>, decoded: Option<DecodedTrack>, out: &mut Vec<AssembledFrame>) {
         // majority track pair of this pass
         let mut trp_h = [0u32; 16];
         for b in &blocks {
@@ -93,9 +108,9 @@ impl TapeAssembler {
             }
         }
         let pass_trp = trp_h.iter().enumerate().max_by_key(|(_, c)| **c).filter(|(_, c)| **c > 0).map(|(i, _)| i as u8);
-        let pass_abst = match pass.abs_track {
+        let pass_abst = match pass_abs {
             Some(a) if self.last_pass.is_none_or(|l| a.abs_diff(l) < 64) => {
-                if let Some(t) = pass.track_pair {
+                if let Some(t) = pass_pair {
                     self.offset_votes[((a + self.tpf * 1000 - 2 * t as u32) % self.tpf) as usize] += 1;
                 }
                 Some(a)
@@ -114,7 +129,8 @@ impl TapeAssembler {
         };
         let Some(pa) = pass_abst else { return };
         self.last_pass = Some(pa);
-        for b in blocks {
+        let mut targets: Vec<u32> = Vec::with_capacity(blocks.len());
+        for b in &blocks {
             let a = if b.id_status == IdStatus::Ok && b.kind != SectorKind::Subcode {
                 let t = b.id[0] & 15;
                 // same parity as the pass, nearest with matching pair number
@@ -130,7 +146,20 @@ impl TapeAssembler {
             } else {
                 pa
             };
-            self.pending.entry(a).or_default().push(b);
+            targets.push(a);
+        }
+        let single = targets.first().copied().filter(|&a0| targets.iter().all(|&a| a == a0) && !self.pending.contains_key(&a0));
+        match (single, decoded) {
+            (Some(a), Some(t)) => {
+                self.pending.insert(a, (blocks, Some(t)));
+            }
+            _ => {
+                for (b, a) in blocks.into_iter().zip(targets) {
+                    let e = self.pending.entry(a).or_default();
+                    e.1 = None; // blocks from several passes / partial pass: decode again
+                    e.0.push(b);
+                }
+            }
         }
         self.max_seen = self.max_seen.max(pa);
         self.finalize(false, out);
@@ -141,9 +170,15 @@ impl TapeAssembler {
         let ready: Vec<u32> = self.pending.keys().copied().filter(|&a| all || a < limit).collect();
         let off = self.offset();
         for a in ready {
-            let blocks = self.pending.remove(&a).unwrap();
-            let mut t = DecodedTrack::from_blocks(&blocks);
-            t.decode(&self.opts);
+            let (blocks, pre) = self.pending.remove(&a).unwrap();
+            let mut t = match pre {
+                Some(t) => t,
+                None => {
+                    let mut t = DecodedTrack::from_blocks(&blocks);
+                    t.decode(&self.opts);
+                    t
+                }
+            };
             t.abs_track = Some(a);
             let rel = a.wrapping_sub(off);
             let fno = (rel / self.tpf) as u64;

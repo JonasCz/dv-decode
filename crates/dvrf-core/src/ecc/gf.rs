@@ -76,6 +76,12 @@ impl Gf {
         if a == 0 { None } else { Some(self.log[a as usize] as usize) }
     }
 
+    /// Raw exp table entry (`i < 2·order`; larger indices up to the table end read 0).
+    #[inline(always)]
+    pub(crate) fn exp_at(&self, i: usize) -> u8 {
+        self.exp[i]
+    }
+
     /// Branch-free multiplication.
     #[inline(always)]
     pub const fn mul(&self, a: u8, b: u8) -> u8 {

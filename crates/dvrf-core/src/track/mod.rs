@@ -123,14 +123,13 @@ impl Sector {
         let r = outer.parity();
         self.outer_failed_cols = 0;
         let mut changed = false;
-        let mut synd = [0u8; 16];
         let mut col = vec![0u8; n];
         let mut cand: Vec<usize> = Vec::with_capacity(bad.len());
         for c in 0..85 {
             for (i, row) in self.data.iter().enumerate() {
                 col[i] = row[c];
             }
-            if outer.syndromes(&col, &mut synd) {
+            if outer.is_valid(&col) {
                 continue;
             }
             // candidate erasures: bytes of bad rows, least reliable first
@@ -147,9 +146,18 @@ impl Sector {
                 trials[nt] = cand.len();
                 nt += 1;
             }
-            let subsets: &[usize] = if opts.soft_outer { &[r - 2, r - 4, r - 6, 2, 0] } else { &[0] };
+            // erasure counts to try (least reliable bytes of bad rows first); every trial must
+            // leave >= 1 parity symbol unused (checked below) to catch mis-corrections
+            let wide: [usize; 6] = [r - 1, r - 2, r - 3, r - 4, 2, 0];
+            let subsets: &[usize] = if !opts.soft_outer {
+                &[0]
+            } else if opts.wide_outer {
+                &wide
+            } else {
+                &[r - 2, r - 4, r - 6, 2, 0]
+            };
             for &f in subsets {
-                if f < cand.len() && nt < trials.len() {
+                if f < cand.len() && nt < trials.len() && !trials[..nt].contains(&f) {
                     trials[nt] = f;
                     nt += 1;
                 }
@@ -157,7 +165,9 @@ impl Sector {
             for &f in &trials[..nt] {
                 let full = f == cand.len();
                 match outer.decode(&mut col, &cand[..f]) {
-                    Ok(info) if full || f + 2 * info.errors < r => {
+                    // an error-free (Clean) row is far more trustworthy than a column decode
+                    // that would change it: treat that as a mis-correction
+                    Ok(info) if (full || f + 2 * info.errors < r) && !(opts.wide_outer && (0..n).any(|i| col[i] != orig[i] && self.status[i] == RowStatus::Clean)) => {
                         ok = true;
                         break;
                     }
@@ -189,7 +199,7 @@ impl Sector {
             if self.status[i] == RowStatus::Missing && !can_fill_missing {
                 continue;
             }
-            if inner.syndromes(&self.data[i], &mut synd) {
+            if inner.is_valid(&self.data[i]) {
                 self.status[i] = RowStatus::OuterCorrected;
                 changed = true;
             } else if self.status[i] != RowStatus::Missing {
@@ -208,7 +218,7 @@ fn mean_rel(r: &[f32]) -> f32 {
     r.iter().map(|v| v.min(50.0)).sum::<f32>() / r.len() as f32
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodeOptions {
     /// Max symbols the inner code may correct in errors-only mode (≤ 4). Lower = fewer
     /// mis-corrections, more work for the outer code.
@@ -218,11 +228,14 @@ pub struct DecodeOptions {
     pub iterations: usize,
     /// Use per-byte reliabilities to choose outer-code erasures (vs. whole-row erasures).
     pub soft_outer: bool,
+    /// More erasure-count trials per column, and never let a column decode change a
+    /// row whose inner codeword was error-free.
+    pub wide_outer: bool,
 }
 
 impl Default for DecodeOptions {
     fn default() -> Self {
-        DecodeOptions { inner_max_errors: 4, inner_erasure_trials: true, iterations: 4, soft_outer: true }
+        DecodeOptions { inner_max_errors: 4, inner_erasure_trials: true, iterations: 4, soft_outer: true, wide_outer: std::env::var_os("DVRF_NARROWOUTER").is_none() }
     }
 }
 

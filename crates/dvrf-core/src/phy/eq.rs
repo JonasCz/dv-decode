@@ -67,7 +67,24 @@ target {}
             y[k] = acc;
         }
     }
+
+    /// Same as [`Self::apply`] with `first_center = half`, on the de-interleaved input
+    /// (`xe[i] = x2[2i]`, `xo[i] = x2[2i+1]`). Tap-outer loop over contiguous arrays (vectorizes);
+    /// every output is summed in the same order as `apply`, so results are bit-identical.
+    pub fn apply_eo(&self, xe: &[f32], xo: &[f32], n: usize, y: &mut [f32]) {
+        let y = &mut y[..n];
+        y.fill(self.dc);
+        for (j, &w) in self.w.iter().enumerate() {
+            let src = if j % 2 == 0 { &xe[j / 2..j / 2 + n] } else { &xo[j / 2..j / 2 + n] };
+            for (yk, &s) in y.iter_mut().zip(src) {
+                *yk += s * w;
+            }
+        }
+    }
 }
+
+/// Padded regression row length for [`LsTrainer::add_rows`].
+pub const ROW: usize = 32;
 
 /// Accumulates normal equations for joint FSE/GPR least squares.
 #[derive(Clone)]
@@ -126,6 +143,99 @@ impl LsTrainer {
             *v *= f;
         }
         self.count = (self.count as f64 * f) as usize;
+    }
+
+    /// Regression row of one observation (as used by [`Self::add`]), zero-padded to
+    /// [`ROW`] entries; returns the desired value `d`. Requires `dim <= ROW`.
+    pub fn fill_row(&self, x: &[f32], t: &[f32], row: &mut [f64; ROW]) -> f64 {
+        let c = (self.tlen - 1) / 2;
+        *row = [0.0; ROW];
+        let mut n = 0;
+        for &v in x.iter().take(self.ntaps) {
+            row[n] = v as f64;
+            n += 1;
+        }
+        row[n] = 1.0;
+        n += 1;
+        if self.learn_target {
+            for (i, &tv) in t.iter().enumerate().take(self.tlen) {
+                if i != c {
+                    row[n] = -(tv as f64);
+                    n += 1;
+                }
+            }
+            t[c] as f64
+        } else {
+            t.iter().zip(self.fixed_target.iter()).map(|(a, b)| (*a as f64) * (*b as f64)).sum()
+        }
+    }
+
+    /// Whether [`Self::add_rows`] can be used (dimension fits a padded row).
+    pub fn batched(&self) -> bool {
+        self.dim <= ROW
+    }
+
+    /// Add many observations (rows from [`Self::fill_row`]). Same result as calling
+    /// [`Self::add`] for each row in order: every accumulator receives the same products in
+    /// the same order (`add` skips u_i = 0, here ±0 is added, which can at most flip the sign
+    /// of an exactly-zero sum). The accumulation is register-blocked (4×8 tiles of R stay in
+    /// registers over a chunk of rows that fits L1) and only the upper triangle is computed.
+    pub fn add_rows(&mut self, rows: &[[f64; ROW]], d: &[f64]) {
+        assert!(self.dim <= ROW && rows.len() == d.len());
+        for (rc, dc) in rows.chunks(48).zip(d.chunks(48)) {
+            self.add_rows_chunk(rc, dc);
+        }
+        self.mirror();
+    }
+
+    fn add_rows_chunk(&mut self, rows: &[[f64; ROW]], d: &[f64]) {
+        let dim = self.dim;
+        // 4×8 tiles over the upper triangle (tiles straddling the diagonal compute both
+        // halves; the lower half equals the mirrored value bit for bit)
+        let mut ib = 0;
+        while ib < dim {
+            let mut jb = ib / 8 * 8;
+            while jb < dim {
+                let mut acc = [[0f64; 8]; 4];
+                for a in 0..4 {
+                    for b in 0..8 {
+                        let (i, j) = (ib + a, jb + b);
+                        if i < dim && j < dim {
+                            acc[a][b] = self.r[i * dim + j];
+                        }
+                    }
+                }
+                // (port-throughput bound: 8 mul + 8 add per row; wider tiles spill registers)
+                tile_4x8(&mut acc, rows, ib, jb);
+                for a in 0..4 {
+                    for b in 0..8 {
+                        let (i, j) = (ib + a, jb + b);
+                        if i < dim && j < dim {
+                            self.r[i * dim + j] = acc[a][b];
+                        }
+                    }
+                }
+                jb += 8;
+            }
+            ib += 4;
+        }
+        for (row, &dv) in rows.iter().zip(d) {
+            for i in 0..dim {
+                self.p[i] += row[i] * dv;
+            }
+        }
+        self.count += rows.len();
+    }
+
+    /// Mirror the upper triangle into the lower one (after [`Self::add_rows`], whose tiles
+    /// cover only j >= floor8(i)).
+    fn mirror(&mut self) {
+        let dim = self.dim;
+        for i in 0..dim {
+            for j in 0..i / 8 * 8 {
+                self.r[i * dim + j] = self.r[j * dim + i];
+            }
+        }
     }
 
     /// Add one observation: FSE input window `x` (ntaps values) and transition vector
@@ -188,5 +298,108 @@ impl LsTrainer {
             self.fixed_target.clone()
         };
         Some(EqDesign { w, dc, target })
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn add_rows_matches_add() {
+        let mut s = 0x1234_5678u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 2001) as f32 / 1000.0 - 1.0
+        };
+        let mut a = LsTrainer::new(25, 5, true, vec![0.3, 0.7, 1.0, 0.7, 0.3]);
+        let mut b = a.clone();
+        let mut rows = Vec::new();
+        let mut d = Vec::new();
+        for _ in 0..300 {
+            let x: Vec<f32> = (0..25).map(|_| rnd()).collect();
+            let t: Vec<f32> = (0..5).map(|_| (rnd() * 1.5).round().clamp(-1.0, 1.0)).collect();
+            a.add(&x, &t);
+            let mut row = [0f64; ROW];
+            d.push(b.fill_row(&x, &t, &mut row));
+            rows.push(row);
+        }
+        b.add_rows(&rows, &d);
+        assert_eq!(a.count, b.count);
+        assert_eq!(a.p, b.p);
+        for (x, y) in a.r.iter().zip(&b.r) {
+            assert!(x == y, "{x} vs {y}"); // == treats -0 and +0 alike
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench_train {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn bench_add_rows() {
+        let mut t = LsTrainer::new(25, 5, true, vec![0.3, 0.7, 1.0, 0.7, 0.3]);
+        let rows: Vec<[f64; ROW]> = (0..775).map(|k| std::array::from_fn(|i| if i < 30 { ((k * 31 + i * 7) % 13) as f64 - 6.0 } else { 0.0 })).collect();
+        let d: Vec<f64> = (0..775).map(|k| (k % 3) as f64 - 1.0).collect();
+        let mut best = f64::INFINITY;
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                t.add_rows(std::hint::black_box(&rows), &d);
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1e9 / (20.0 * 775.0));
+        }
+        println!("add_rows: {best:.1} ns/row");
+    }
+}
+
+/// acc[a][b] += row[ib + a] * row[jb + b] over all rows, in row order (separate multiply
+/// and add, exactly like the scalar loop). `ib <= ROW - 4`, `jb <= ROW - 8`.
+fn tile_4x8(acc: &mut [[f64; 8]; 4], rows: &[[f64; ROW]], ib: usize, jb: usize) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: AVX2 is enabled for the whole build (cfg above).
+    unsafe {
+        return tile_4x8_avx2(acc, rows, ib, jb);
+    }
+    #[allow(unreachable_code)]
+    for row in rows {
+        let ui: &[f64; 4] = row[ib..ib + 4].try_into().unwrap();
+        let uj: &[f64; 8] = row[jb..jb + 8].try_into().unwrap();
+        for a in 0..4 {
+            for b in 0..8 {
+                acc[a][b] += ui[a] * uj[b];
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+fn tile_4x8_avx2(acc: &mut [[f64; 8]; 4], rows: &[[f64; ROW]], ib: usize, jb: usize) {
+    use std::arch::x86_64::*;
+    assert!(ib + 4 <= ROW && jb + 8 <= ROW);
+    let ld = |s: &[f64]| -> __m256d {
+        // SAFETY: callers pass bounds-checked 4-element slices.
+        unsafe { _mm256_loadu_pd(s.as_ptr()) }
+    };
+    let mut c: [[__m256d; 2]; 4] = std::array::from_fn(|a| [ld(&acc[a][0..4]), ld(&acc[a][4..8])]);
+    for row in rows {
+        let j0 = ld(&row[jb..jb + 4]);
+        let j1 = ld(&row[jb + 4..jb + 8]);
+        for (a, ca) in c.iter_mut().enumerate() {
+            let u = _mm256_set1_pd(row[ib + a]);
+            ca[0] = _mm256_add_pd(ca[0], _mm256_mul_pd(u, j0));
+            ca[1] = _mm256_add_pd(ca[1], _mm256_mul_pd(u, j1));
+        }
+    }
+    for a in 0..4 {
+        // SAFETY: bounds-checked 4-element slices.
+        unsafe {
+            _mm256_storeu_pd(acc[a][0..4].as_mut_ptr(), c[a][0]);
+            _mm256_storeu_pd(acc[a][4..8].as_mut_ptr(), c[a][1]);
+        }
     }
 }

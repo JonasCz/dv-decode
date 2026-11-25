@@ -10,4 +10,5 @@ pub mod format;
 pub mod hdv;
 pub mod phy;
 pub mod pipeline;
+pub mod prof;
 pub mod track;

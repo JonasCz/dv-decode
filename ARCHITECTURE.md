@@ -105,6 +105,56 @@ Bit timing is stable: sync spacing 750 ± 0.4 bits.
 * Parallelism by track (tracks are independent after segmentation) via a worker pool in
   the CLI/io layer — the core stays single-threaded and deterministic.
 
+### Threads and data flow (2026-11-24)
+
+```
+reader thread   file read -> i16 (S16 as is, 8-bit << 8, F32 x 32768), 1 M-sample chunks
+                (buffers recycled via Decoder::take_spare)
+main thread     Decoder::push_owned: chunks kept as Arc<Vec<i16>> (no copies), spans -> jobs,
+                in-order delta merge, bootstrap (head/family groups in parallel, results identical)
+segmenter       TrackSegmenter on its own thread (span sequence is a pure function of the input)
+workers (-j)    per track: gather span (i16), 16-lane high-pass (-> f32), read_track_isolated,
+                inner/outer ECC
+output thread   CLI: DV assembly (reuses the worker's decoded track when a pass maps to one
+                track), HDV outer RS + demux + TS mux, file writing, statistics. HDV rate reports
+                return with a fixed lag (reports caused by push k are applied before push k+2).
+```
+
+Kernels (x86-64-v3: AVX2/FMA baseline in `.cargo/config.toml`; portable fallbacks everywhere,
+`unsafe` is limited to `#[target_feature]` calls and bounds-checked SIMD loads/stores):
+* Fused resampler + equalizer (`phy/fused.rs`): both are linear, so per bit-instant phase
+  (1/64 sample) they collapse into one ~32-tap FIR on the input samples, built per (equalizer
+  taps, samples/bit rounded to 1/1000) and cached per thread (results never depend on cache
+  state). AGC uses the input autocorrelation at lags 0..4 weighted by the phase-averaged
+  interpolation kernel (`Interpolator::power_weights`), which equals the mean square of the
+  T/2 samples; plain input energy over-counts out-of-band noise and hurt low-SNR bootstrap.
+  T/2 samples are interpolated only for blocks that train. `DVRF_TWOSTEP=1` = old path.
+* Viterbi hard decisions: u16 metrics, 16 states per AVX2 register (32..128 states): y and
+  the branch outputs quantized so |y - o| <= 255, branch metric (y - o)^2 >> 4, saturating
+  adds, renormalized every 8 steps; y clamped at 1.5x the largest branch output (also makes
+  the metric robust to noise spikes: fewer failures at low SNR). Same BER as f32 within
+  0.5 % (`int_metrics_ber`). `DVRF_VITF32=1` = f32 path. SOVA (soft retries) stays f32:
+  SIMD ACS for 8..128 states, bit-exact with the scalar path.
+* Resampler (training / two-step path): 8 outputs per step, vectorized index math, 8×8
+  transpose so each output is summed in the scalar order (bit-exact).
+* LS training: rows built in place from precomputed transitions, 4×8 register tiles over the
+  upper triangle (bit-exact). Training on fewer blocks was tried and measurably hurt quality.
+* Sync correlator: 64 positions per register block, f64 running window energies.
+* High-pass: biquad split into 16 interleaved lanes, each lane after the first starts
+  `Biquad::warmup_samples()` early (start transient < e^-24); AVX2 middle section (i16 load +
+  convert, 8×8 transposes, two 8-lane recursions), bit-exact with the scalar lanes.
+* RS: erasure-only decodes skip the Chien search (roots = erasures), incremental log-domain
+  Chien otherwise; validity checks use the remainder (`is_valid`) instead of full syndromes.
+* Sync probing: once one anchor is validated, off-grid correlation peaks are deferred, and
+  only probed if fewer than 4 on-grid anchors were found (on HDV each failed probe is a full
+  block decode). Block MSE (refinement metric) is computed only when a block is retried.
+
+`DVRF_PROF=1 dvrf analyze ...` prints a per-stage profile (summed over threads, `prof.rs`).
+`DVRF_SNR_SEED=n` picks another `--snr` noise realization. Compare changes over several seeds:
+near the decoding cliff results still vary per seed (before the bootstrap acceptance check of
+2026-11-25 a whole head regularly failed to lock and results varied 30x).
+Kernel micro-benchmarks: `cargo test --release -p dvrf-core bench_ -- --ignored --nocapture`.
+
 ## Error recovery strategy
 
 1. Soft-output Viterbi → per-bit reliability → per-byte reliability.
@@ -124,7 +174,10 @@ Working end-to-end: `dvrf decode capture.s16 --fs 80e6 -o out.dv` produces a val
 Sample capture rfA_ntsc-test-1 (11.85 s, 3550 head passes):
 * 3549/3550 tracks with complete video after ECC (the missing one is the partial head pass at
   capture start); audio 49686/49700 rows. ~64 % of video sync blocks error-free before ECC.
-* 4.1× realtime with 16 threads (0.3× single-threaded).
+* `dvrf decode` (2026-11-24, Ryzen 9 5950X, input on SSD): 7.7× realtime at the default
+  `-j 24` (7.2× at -j 16, 5.3× at -j 8), 0.88× single-threaded; before the performance pass
+  1.9× (single-threaded ~3.6× slower than now). HDV 1080i capture (24.8 s): 7.4× at -j 24, 0.91× at -j 1
+  (was 2.45×). -j 32 (SMT) is no faster than -j 24.
 * Noise-injection stress (`--snr DB`): 100 % recovery at 16 dB added-noise SNR, 98.7 % of
   tracks complete at 14 dB, cliff at ~12–13 dB. Soft decoding (Chase inner + reliability
   outer erasures) cuts failed rows ~40 % at 14 dB (`--no-chase`, `--no-soft-outer` to compare).
@@ -150,6 +203,50 @@ Next steps:
 * Ideas for weak reads: per-head equalizers (heads in different condition), multi-read combining
   (average aligned equalized samples of re-reads: +3 dB per doubling, noise is independent),
   soft iterative product decoding (Chase-Pyndiah, ~1-2 dB), DDNP/NPML (~0.5 dB).
+
+### PAL LP test 2 (rfA_PAL_LP_TEST_2, 2026-11-25)
+Reference: the same tape captured over FireWire in 2002 (`2002-11-05_CM990000002772_0002_raw.avi`,
+our 494 frames ≈ its frames 223..717). It is not ground truth: the deck flagged 6558 of our
+matched video DIF blocks itself (STA ≠ 0) and replaced audio it considered broken (whole
+stretches differ even where our audio passes ECC), so it is used for video cross-checks only.
+* Audio sits at the head's entry into the tape: there the RF is 6–10 dB weaker (more at high
+  frequencies) and the first audio blocks (syb 2–6) are essentially never readable (~5–6 dB
+  SNR after equalization, ~30 % bit errors measured against ECC-recovered data; not a timing
+  problem). Audio rows come mostly from the product code: tracks with ≤ 7 unreadable rows are
+  recovered.
+* Changes, LP full capture (old → new): audio rows 42887 → 45812 / 82908, video FAILED rows
+  2312 → 414, video DIF blocks lost (vs. reference, all of them good in the reference) 4611 →
+  1455; no increase in blocks that differ from the reference while we call them good.
+  1. Separate equalizer/target/detector for the SD audio sector (`AuxEq`, swapped in while
+     that sector is decoded), trained on every track; its rows also train the main equalizer.
+  2. ECC-driven training: the audio product code is decoded inside `read_track` and rows only
+     the ECC could repair are re-encoded and trained on (`train_audio_from_ecc`).
+  3. Re-encoding for training picks each 24/25 extra bit (the recorder's free pilot-control
+     choice, which inverts all later bits of its parity class) by the equalized-sample residual
+     instead of copying the detected value (SD only; on HD2 it measurably hurt).
+  4. Outer decode tries more erasure counts per column (r−1 … r−4, 2, 0, always with ≥ 1 spare
+     parity symbol) and never lets a column decode change an error-free row
+     (`DecodeOptions::wide_outer`, `DVRF_NARROWOUTER=1` for the old behaviour).
+* Bootstrap robustness (all formats): starting the LP decode at 4 s used to fail completely
+  (0.4 % raw clean) because the cold start trained on the periodically weak tracks (track
+  index 48–71 of every 144) and the channel never recovered. Now every bootstrap round scores
+  the channel on its buffered tracks (`ReadChannel::score_on`) and rejects it below
+  `BOOT_ACCEPT`; the next tracks bootstrap again from scratch (≤ 40 attempts), and the held-back
+  tracks (`backlog`, ≤ 600) are decoded once a channel is accepted. In auto-detect mode the
+  majority format also trains on unattributed tracks, and an untrained head of it on all its
+  tracks. Effect: LP from 0/4/9 s all ≈ 88.5 % raw clean; noise stress (6 seeds, 1000 tracks):
+  NTSC @16 dB FAILED rows 104675 → 344, HDV @18 dB clean rows 351k → 483k with no head lost
+  (3 of 6 seeds lost a whole head before).
+* Drift watchdog (`Guard`): keeps the best-performing design per head and reverts to it if the
+  running clean fraction falls below half of that (diagnostic: "drift reverts" per head).
+* `--pal`/`--hdv` (forced format) marked every track's detected format Unknown, so all tracks
+  counted as junk and no timecode/date was reported. Fixed; PAL timecodes print with `:`
+  (PC1 bit 6 is the colour-frame flag in 625/50, not drop-frame).
+* Cost: about +12 % wall time on SD (training every track), +3 % on HDV.
+* Remaining: the periodic weak tracks (48–71 of 144: scattered row losses) and audio rows
+  2–6 need more SNR (re-capture with the deck's tracking adjusted, multi-read combining) or
+  iterative soft product decoding; audio concealment (interpolating lost samples instead of
+  muting) would be the audible improvement.
 
 ## Determinism (2026-11-24)
 
@@ -177,7 +274,7 @@ Hdv2_1080i60/50 / Unknown.
 * `FormatTracker` (hysteresis, default 20 tracks): junk tracks are neutral; a switch needs N
   consecutive confident tracks of another format; held tracks join the new segment on
   confirmation (`TrackOutput::{detected_format, active_format, segment, format_change}`).
-* 525 vs 625: AAUX source pack 50/60 flag (bit 6 of PC3; seen on a 625 capture), else track pair
+* 525 vs 625: AAUX source pack 50/60 flag (bit 5 of PC3, as in VAUX; bit 6 is ML and is set on many tapes of both systems), else track pair
   >= 5. HD1 vs DV SD: heuristic on the DTV 5_SB-unit TS mapping in the video sector
   (`hd1_packet_count`), pending ITI/TIA (AP2) decoding. HD2 rate: assumed 60 until the payload
   layer calls `Decoder::report_hd2_rate`.

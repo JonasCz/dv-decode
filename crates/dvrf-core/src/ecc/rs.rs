@@ -327,7 +327,8 @@ impl RsCode {
         let mut found = [(0usize, 0u8); MAX_PARITY];
         let mut nfound = 0;
         let order = gf.order();
-        for idx in 0..n {
+        // Psi(x) at x = X^-1 of position `idx` (and the powers of x, for Forney)
+        let eval = |idx: usize| -> (u8, [u8; POLY_LEN], u8) {
             let p = n - 1 - idx;
             let x = gf.alpha_pow((order - p % order) % order);
             let mut xp = [1u8; POLY_LEN];
@@ -338,12 +339,10 @@ impl RsCode {
             for i in 0..=d {
                 val ^= gf.mul(psi[i], xp[i]);
             }
-            if val != 0 {
-                continue;
-            }
-            if nfound == d {
-                return Err(RsError::Uncorrectable);
-            }
+            (val, xp, x)
+        };
+        let forney = |idx: usize, xp: &[u8; POLY_LEN], x: u8| -> Option<u8> {
+            let p = n - 1 - idx;
             let mut der = 0;
             let mut i = 1;
             while i <= d {
@@ -351,7 +350,7 @@ impl RsCode {
                 i += 2;
             }
             if der == 0 {
-                return Err(RsError::Uncorrectable);
+                return None;
             }
             let mut om = 0;
             let mut xpi = 1u8;
@@ -359,12 +358,62 @@ impl RsCode {
                 om ^= gf.mul(o, xpi);
                 xpi = gf.mul(xpi, x);
             }
-            let y = gf.mul(gf.alpha_pow(p), gf.div(om, der));
-            found[nfound] = (idx, y);
-            nfound += 1;
-        }
-        if nfound != d {
-            return Err(RsError::Uncorrectable);
+            Some(gf.mul(gf.alpha_pow(p), gf.div(om, der)))
+        };
+        if l == 0 {
+            // No errors besides the erasures: Psi = Gamma, whose roots are exactly the
+            // (distinct, in-range) erasure positions, so the Chien search would find just
+            // those. Evaluate Forney there directly (same values, same order).
+            let mut pos = [0usize; MAX_PARITY];
+            pos[..f].copy_from_slice(erasures);
+            pos[..f].sort_unstable();
+            for &idx in &pos[..f] {
+                let (val, xp, x) = eval(idx);
+                debug_assert_eq!(val, 0);
+                let Some(y) = forney(idx, &xp, x) else { return Err(RsError::Uncorrectable) };
+                found[nfound] = (idx, y);
+                nfound += 1;
+            }
+        } else {
+            // incremental Chien search in the log domain: term i = psi_i * x^i, and x gains a
+            // factor alpha per position, so log(term i) advances by i (same values as `eval`)
+            let mut lt = [0usize; POLY_LEN];
+            let mut nzt = [0usize; POLY_LEN];
+            let mut nnz = 0;
+            let e0 = (order - (n - 1) % order) % order;
+            for i in 0..=d {
+                if let Some(lg) = gf.log(psi[i]) {
+                    lt[nnz] = (lg + i * e0) % order;
+                    nzt[nnz] = i;
+                    nnz += 1;
+                }
+            }
+            for idx in 0..n {
+                let mut val = 0u8;
+                for &l in &lt[..nnz] {
+                    val ^= gf.exp_at(l);
+                }
+                for (l, &i) in lt[..nnz].iter_mut().zip(&nzt[..nnz]) {
+                    *l += i;
+                    if *l >= order {
+                        *l -= order;
+                    }
+                }
+                if val != 0 {
+                    continue;
+                }
+                let (val, xp, x) = eval(idx);
+                debug_assert_eq!(val, 0);
+                if nfound == d {
+                    return Err(RsError::Uncorrectable);
+                }
+                let Some(y) = forney(idx, &xp, x) else { return Err(RsError::Uncorrectable) };
+                found[nfound] = (idx, y);
+                nfound += 1;
+            }
+            if nfound != d {
+                return Err(RsError::Uncorrectable);
+            }
         }
 
         for &(idx, y) in &found[..nfound] {

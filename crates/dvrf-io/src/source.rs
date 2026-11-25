@@ -68,6 +68,46 @@ impl RawFileSource {
         Ok(())
     }
 
+    /// Read up to `out.len()` samples as 16-bit integers (full scale ±32768: S16 as is,
+    /// 8-bit formats shifted left by 8 (exact), F32 scaled by 32768, rounded and clamped);
+    /// returns number read (0 at EOF).
+    pub fn read_i16(&mut self, out: &mut [i16]) -> io::Result<usize> {
+        let nb = out.len() * self.fmt.bytes();
+        self.buf.resize(nb, 0);
+        let mut got = 0;
+        while got < nb {
+            let r = self.rd.read(&mut self.buf[got..])?;
+            if r == 0 {
+                break;
+            }
+            got += r;
+        }
+        let n = got / self.fmt.bytes();
+        match self.fmt {
+            SampleFormat::S16 => {
+                for (o, c) in out.iter_mut().zip(self.buf[..n * 2].chunks_exact(2)) {
+                    *o = i16::from_le_bytes([c[0], c[1]]);
+                }
+            }
+            SampleFormat::U8 => {
+                for (o, &b) in out.iter_mut().zip(self.buf[..n].iter()) {
+                    *o = (b as i16 - 128) << 8;
+                }
+            }
+            SampleFormat::S8 => {
+                for (o, &b) in out.iter_mut().zip(self.buf[..n].iter()) {
+                    *o = ((b as i8) as i16) << 8;
+                }
+            }
+            SampleFormat::F32 => {
+                for (o, c) in out.iter_mut().zip(self.buf[..n * 4].chunks_exact(4)) {
+                    *o = (f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// Read up to `out.len()` samples; returns number read (0 at EOF).
     pub fn read(&mut self, out: &mut [f32]) -> io::Result<usize> {
         let nb = out.len() * self.fmt.bytes();
@@ -104,5 +144,32 @@ impl RawFileSource {
             }
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    /// `DVRF_BENCH_FILE=<capture.s16> cargo test --release -p dvrf-io bench_read -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_read() {
+        let Ok(p) = std::env::var("DVRF_BENCH_FILE") else { return };
+        let mut src = RawFileSource::open(Path::new(&p), SampleFormat::S16).unwrap();
+        let mut chunk = vec![0f32; 1 << 20];
+        let t0 = std::time::Instant::now();
+        let mut n = 0u64;
+        let mut tconv = 0f64;
+        loop {
+            let t = std::time::Instant::now();
+            let k = src.read(&mut chunk).unwrap();
+            tconv += t.elapsed().as_secs_f64();
+            if k == 0 {
+                break;
+            }
+            n += k as u64;
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!("read {n} samples in {dt:.2}s: {:.0} MB/s of s16 ({tconv:.2}s in read)", n as f64 * 2.0 / dt / 1e6);
     }
 }
