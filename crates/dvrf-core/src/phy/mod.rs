@@ -7,11 +7,13 @@ pub mod deframe;
 pub mod eq;
 pub mod fused;
 pub mod hpf;
+pub mod input;
 pub mod interp;
 pub mod linalg;
 pub mod reader;
 pub mod segment;
 pub mod sync;
+pub mod trick;
 pub mod viterbi;
 
 pub use reader::{RawSyncBlock, ReadChannel, ReadConfig, TrackReport};

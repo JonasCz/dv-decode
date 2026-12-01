@@ -40,6 +40,34 @@ pub struct TapeAssembler {
     opts: DecodeOptions,
     /// passes without readable ABST that were placed by prediction
     pub predicted_passes: u64,
+    /// Extra blocks per absolute track from other reads (e.g. a trick-play capture of the
+    /// same tape section, placed by the caller), merged when the track is finalized.
+    extra: BTreeMap<u32, Vec<RawSyncBlock>>,
+    pub merge: MergeStats,
+}
+
+/// Effect of merging [`TapeAssembler::inject`]ed blocks (tracks that had any).
+#[derive(Clone, Debug, Default)]
+pub struct MergeStats {
+    pub tracks: u64,
+    pub blocks: u64,
+    /// extra payload blocks whose sequence number contradicts the track's (dropped)
+    pub seq_rejects: u64,
+    /// tracks built from injected blocks alone (no pushed pass had data for them)
+    pub alone: u64,
+    /// extra inner-clean rows vs rows the track already had good: identical / different
+    pub agree: u64,
+    pub disagree: u64,
+    /// good rows (audio, video) before / after the merge
+    pub before: [u64; 2],
+    pub after: [u64; 2],
+    /// tracks with complete (audio, video) before / after
+    pub complete_before: [u64; 2],
+    pub complete_after: [u64; 2],
+    /// rows (audio, video) the merge made good that were bad before
+    pub gained: [u64; 2],
+    /// rows good before and bad after (should be 0)
+    pub lost: [u64; 2],
 }
 
 impl TapeAssembler {
@@ -59,7 +87,84 @@ impl TapeAssembler {
             frames: BTreeMap::new(),
             opts,
             predicted_passes: 0,
+            extra: BTreeMap::new(),
+            merge: MergeStats::default(),
         }
+    }
+
+    /// Blocks to merge into absolute track `abs` when it is finalized.
+    /// Tracks that get no block from a pushed pass are built from the injected blocks alone
+    /// (a whole tape section can be decoded from injected blocks only).
+    pub fn inject(&mut self, abs: u32, blocks: Vec<RawSyncBlock>) {
+        self.extra.entry(abs).or_default().extend(blocks);
+    }
+
+    /// Votes for the ABST offset (track pair 0 at `(a - off) mod tpf == 0`), for callers that
+    /// place blocks themselves and push no passes.
+    pub fn vote_offset(&mut self, off: u32, n: u32) {
+        self.offset_votes[(off % self.tpf) as usize] += n;
+    }
+
+    fn merge_extra(&mut self, a: u32, blocks: &[RawSyncBlock], t: DecodedTrack) -> DecodedTrack {
+        let Some(mut ex) = self.extra.remove(&a) else { return t };
+        let m = &mut self.merge;
+        m.tracks += 1;
+        if t.seq.is_none() && t.video.good_rows() + t.audio.good_rows() == 0 {
+            m.alone += 1;
+        }
+        // payload sequence number: the track's, else the majority of the injected blocks
+        let seq = t.seq.or_else(|| {
+            let mut h = [0u32; 16];
+            for b in ex.iter().filter(|b| b.id_status == IdStatus::Ok && b.kind != SectorKind::Subcode && matches!(b.syb, 2..=10 | 19..=156)) {
+                h[(b.id[0] >> 4) as usize] += 1;
+            }
+            let (i, c) = h.iter().enumerate().max_by_key(|(_, c)| **c).unwrap();
+            (*c > 0).then_some(i as u8)
+        });
+        if let Some(s) = seq {
+            let n0 = ex.len();
+            // (only blocks whose ID checked: a damaged ID says nothing about the block)
+            ex.retain(|b| !(b.id_status == IdStatus::Ok && b.kind != SectorKind::Subcode && matches!(b.syb, 2..=10 | 19..=156) && b.id[0] >> 4 != s));
+            m.seq_rejects += (n0 - ex.len()) as u64;
+        }
+        m.blocks += ex.len() as u64;
+        for b in ex.iter().filter(|b| b.inner_clean && b.nbytes == 90) {
+            let sec = if b.syb <= 16 { &t.audio } else { &t.video };
+            if let Some(i) = (b.syb as usize).checked_sub(sec.first_syb as usize).filter(|&i| i < sec.rows) {
+                if sec.status[i].good() {
+                    if sec.data[i][..] == b.bytes[5..90] {
+                        m.agree += 1;
+                    } else {
+                        m.disagree += 1;
+                    }
+                }
+            }
+        }
+        let mut all: Vec<RawSyncBlock> = blocks.to_vec();
+        all.extend(ex);
+        let mut n = DecodedTrack::from_blocks(&all);
+        n.decode(&self.opts);
+        for (k, (s0, s1)) in [(&t.audio, &n.audio), (&t.video, &n.video)].into_iter().enumerate() {
+            m.before[k] += s0.good_rows() as u64;
+            m.after[k] += s1.good_rows() as u64;
+            m.complete_before[k] += (s0.good_rows() == s0.rows) as u64;
+            m.complete_after[k] += (s1.good_rows() == s1.rows) as u64;
+            for i in 0..s0.rows {
+                match (s0.status[i].good(), s1.status[i].good()) {
+                    (false, true) => m.gained[k] += 1,
+                    (true, false) => m.lost[k] += 1,
+                    _ => {}
+                }
+            }
+        }
+        // keep the pass's subcode/ID view where the merge has none
+        if n.seq.is_none() {
+            n.seq = t.seq;
+        }
+        if n.track_pair.is_none() {
+            n.track_pair = t.track_pair;
+        }
+        n
     }
 
     fn offset(&self) -> u32 {
@@ -167,11 +272,16 @@ impl TapeAssembler {
 
     fn finalize(&mut self, all: bool, out: &mut Vec<AssembledFrame>) {
         let limit = self.max_seen.saturating_sub(self.horizon);
-        let ready: Vec<u32> = self.pending.keys().copied().filter(|&a| all || a < limit).collect();
+        let mut ready: Vec<u32> = self.pending.keys().copied().filter(|&a| all || a < limit).collect();
+        // injected tracks no pass reached: once the read position is past them (all of them
+        // at the end, or always when no pass was pushed at all)
+        let elim = if all || self.last_pass.is_none() { u32::MAX } else { limit };
+        ready.extend(self.extra.keys().copied().filter(|&a| a < elim && !self.pending.contains_key(&a)));
+        ready.sort_unstable();
         let off = self.offset();
         for a in ready {
-            let (blocks, pre) = self.pending.remove(&a).unwrap();
-            let mut t = match pre {
+            let (blocks, pre) = self.pending.remove(&a).unwrap_or_default();
+            let t = match pre {
                 Some(t) => t,
                 None => {
                     let mut t = DecodedTrack::from_blocks(&blocks);
@@ -179,6 +289,7 @@ impl TapeAssembler {
                     t
                 }
             };
+            let mut t = self.merge_extra(a, &blocks, t);
             t.abs_track = Some(a);
             let rel = a.wrapping_sub(off);
             let fno = (rel / self.tpf) as u64;

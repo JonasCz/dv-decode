@@ -38,11 +38,21 @@ pub enum Stage {
     Demux,
     ProbeMiss,
     FirBuild,
+    /// whole per-block trick-play read of a scan (`ReadChannel::scan_blocks`; nested)
+    TrickScan,
+    /// whole normal read of a job (`read_track_isolated`; nested)
+    JobRead,
+    /// trick-play block decodes from a sync seed / along a flywheel walk (incl. misses)
+    TrickSeed,
+    TrickWalk,
+    TrickWalkMiss,
+    TrickSync,
+    TrickProbe,
 }
 
-pub const NSTAGES: usize = 28;
+pub const NSTAGES: usize = 35;
 pub const NAMES: [&str; NSTAGES] = [
-    "hpf", "sync-scan", "probe-id", "resample", "equalize", "viterbi-hard", "viterbi-soft", "block-post", "train", "timing-est", "track-ecc", "hd2-inner", "solve", "job-copy", "train-acc", "BOOTSTRAP(main)", "WAIT(main)", "BOOT-flush", "BOOT-train", "BOOT-final", "SEGMENT(main)", "ADVANCE(main)", "DISPATCH(main)", "EMIT(main)", "hdv-outer(main)", "hdv-demux(main)", "probe-miss", "fir-build",
+    "hpf", "sync-scan", "probe-id", "resample", "equalize", "viterbi-hard", "viterbi-soft", "block-post", "train", "timing-est", "track-ecc", "hd2-inner", "solve", "job-copy", "train-acc", "BOOTSTRAP(main)", "WAIT(main)", "BOOT-flush", "BOOT-train", "BOOT-final", "SEGMENT(main)", "ADVANCE(main)", "DISPATCH(main)", "EMIT(main)", "hdv-outer(main)", "hdv-demux(main)", "probe-miss", "fir-build", "TRICK-SCAN", "JOB-READ", "trick-seed", "trick-walk", "trick-walk-miss", "trick-sync", "trick-probe",
 ];
 
 static NS: [AtomicU64; NSTAGES] = [const { AtomicU64::new(0) }; NSTAGES];

@@ -10,6 +10,9 @@
 
 pub const MAX_MEMORY: usize = 7;
 
+/// Metric penalty of a trellis state that violates an a-priori known bit.
+const PRUNED: f32 = 1e20;
+
 /// Convert a transition-domain target `f` (taps on t_{k+L}..t_{k-L'} where
 /// t_k = (a_k − a_{k−1})/2) into NRZ-domain taps `c = f * (1 − D) / 2`.
 pub fn transition_to_nrz(f: &[f32]) -> Vec<f32> {
@@ -364,28 +367,28 @@ impl Viterbi {
             // binary supports it.
             return unsafe {
                 match (self.ns, soft) {
-                    (16, false) => self.acs_avx2::<1, false>(y),
-                    (32, false) => self.acs_avx2::<2, false>(y),
-                    (64, false) => self.acs_avx2::<4, false>(y),
-                    (128, false) => self.acs_avx2::<8, false>(y),
-                    (16, true) => self.acs_avx2::<1, true>(y),
-                    (32, true) => self.acs_avx2::<2, true>(y),
-                    (64, true) => self.acs_avx2::<4, true>(y),
-                    _ => self.acs_avx2::<8, true>(y),
+                    (16, false) => self.acs_avx2::<1, false, false>(y, &[]),
+                    (32, false) => self.acs_avx2::<2, false, false>(y, &[]),
+                    (64, false) => self.acs_avx2::<4, false, false>(y, &[]),
+                    (128, false) => self.acs_avx2::<8, false, false>(y, &[]),
+                    (16, true) => self.acs_avx2::<1, true, false>(y, &[]),
+                    (32, true) => self.acs_avx2::<2, true, false>(y, &[]),
+                    (64, true) => self.acs_avx2::<4, true, false>(y, &[]),
+                    _ => self.acs_avx2::<8, true, false>(y, &[]),
                 }
             };
         }
         match (self.ns, soft) {
-            (8, false) => self.acs_scalar::<8, 4, false>(y),
-            (16, false) => self.acs_scalar::<16, 8, false>(y),
-            (32, false) => self.acs_scalar::<32, 16, false>(y),
-            (64, false) => self.acs_scalar::<64, 32, false>(y),
-            (128, false) => self.acs_scalar::<128, 64, false>(y),
-            (8, true) => self.acs_scalar::<8, 4, true>(y),
-            (16, true) => self.acs_scalar::<16, 8, true>(y),
-            (32, true) => self.acs_scalar::<32, 16, true>(y),
-            (64, true) => self.acs_scalar::<64, 32, true>(y),
-            _ => self.acs_scalar::<128, 64, true>(y),
+            (8, false) => self.acs_scalar::<8, 4, false, false>(y, &[]),
+            (16, false) => self.acs_scalar::<16, 8, false, false>(y, &[]),
+            (32, false) => self.acs_scalar::<32, 16, false, false>(y, &[]),
+            (64, false) => self.acs_scalar::<64, 32, false, false>(y, &[]),
+            (128, false) => self.acs_scalar::<128, 64, false, false>(y, &[]),
+            (8, true) => self.acs_scalar::<8, 4, true, false>(y, &[]),
+            (16, true) => self.acs_scalar::<16, 8, true, false>(y, &[]),
+            (32, true) => self.acs_scalar::<32, 16, true, false>(y, &[]),
+            (64, true) => self.acs_scalar::<64, 32, true, false>(y, &[]),
+            _ => self.acs_scalar::<128, 64, true, false>(y, &[]),
         }
     }
 
@@ -396,9 +399,16 @@ impl Viterbi {
     /// re-interleaved into natural order afterwards.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[target_feature(enable = "avx2")]
-    fn acs_avx2<const V: usize, const SOFT: bool>(&mut self, y: &[f32]) -> usize {
+    fn acs_avx2<const V: usize, const SOFT: bool, const CONS: bool>(&mut self, y: &[f32], cons: &[i8]) -> usize {
         use std::arch::x86_64::*;
         let ns = 16 * V;
+        // constraint penalties per lane (state bits 0..2 = lane bits): pen[c] prunes the
+        // states with a_k ^ a_{k-2} != c
+        let pv = |c: u32| -> __m256 {
+            let f = |l: u32| if ((l & 1) ^ ((l >> 2) & 1)) != c { PRUNED } else { 0.0 };
+            _mm256_setr_ps(f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7))
+        };
+        let pen = [pv(0), pv(1)];
         let ld = |f: &dyn Fn(usize) -> f32, i: usize| -> __m256 {
             let b = 8 * i;
             _mm256_setr_ps(f(b), f(b + 1), f(b + 2), f(b + 3), f(b + 4), f(b + 5), f(b + 6), f(b + 7))
@@ -433,7 +443,12 @@ impl Viterbi {
                 me |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(me1, me0)) as u64) << (8 * i);
                 mo |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(mo1, mo0)) as u64) << (8 * i);
                 // min_ps(a, b) = a < b ? a : b
-                let (a, b) = il(_mm256_min_ps(me1, me0), _mm256_min_ps(mo1, mo0));
+                let (mut a, mut b) = il(_mm256_min_ps(me1, me0), _mm256_min_ps(mo1, mo0));
+                if CONS && cons[k] >= 0 {
+                    let p = pen[cons[k] as usize];
+                    a = _mm256_add_ps(a, p);
+                    b = _mm256_add_ps(b, p);
+                }
                 nat[2 * i] = a;
                 nat[2 * i + 1] = b;
                 if SOFT {
@@ -483,7 +498,7 @@ impl Viterbi {
     }
 
     /// Portable ACS (`H` = NS/2 butterflies), same layout and results as [`Self::acs_avx2`].
-    fn acs_scalar<const NS: usize, const H: usize, const SOFT: bool>(&mut self, y: &[f32]) -> usize {
+    fn acs_scalar<const NS: usize, const H: usize, const SOFT: bool, const CONS: bool>(&mut self, y: &[f32], cons: &[i8]) -> usize {
         let mut oe0 = [0f32; H];
         let mut oo0 = [0f32; H];
         let mut oe1 = [0f32; H];
@@ -517,6 +532,13 @@ impl Viterbi {
                     if SOFT {
                         self.delta[k * NS + 2 * j] = (me0 - me1).abs();
                         self.delta[k * NS + 2 * j + 1] = (mo0 - mo1).abs();
+                    }
+                }
+            }
+            if CONS && cons[k] >= 0 {
+                for (st, v) in np.iter_mut().enumerate() {
+                    if ((st & 1) ^ ((st >> 2) & 1)) as i8 != cons[k] {
+                        *v += PRUNED;
                     }
                 }
             }
@@ -570,6 +592,82 @@ impl Viterbi {
         }
     }
     fn detect_generic(&mut self, y: &[f32], bits: &mut [u8], rel: Option<&mut [f32]>) {
+        self.detect_generic_c(y, bits, rel, None)
+    }
+
+    /// Soft detection with a-priori known precoded data bits: `cons[k]` = 0/1 requires
+    /// `a_k ^ a_{k-2}` (the recorded data bit before the 1/(1+D^2) precoder) to equal it,
+    /// -1 = unconstrained. Branches that violate a constraint are pruned, so error events
+    /// cannot extend into known bits (ECC feedback to the detector; generic f32 path, used
+    /// only for blocks the product decoder could not repair).
+    pub fn detect_constrained(&mut self, y: &[f32], bits: &mut [u8], rel: Option<&mut [f32]>, cons: &[i8]) {
+        assert!(cons.len() >= y.len() && self.m >= 2);
+        if !matches!(self.ns, 8 | 16 | 32 | 64 | 128) {
+            let soft = std::mem::replace(&mut self.soft, true);
+            self.detect_generic_c(y, bits, rel, Some(cons));
+            self.soft = soft;
+            return;
+        }
+        let n = y.len();
+        assert!(bits.len() >= n);
+        self.surv64.clear();
+        self.surv64.resize(n, 0);
+        let soft = rel.is_some();
+        if soft {
+            self.delta.clear();
+            self.delta.resize(n * self.ns, 0.0);
+        }
+        let s_end = self.acs_cons(y, cons, soft);
+        let top = self.m - 1;
+        let mut s = s_end;
+        self.path.clear();
+        self.path.resize(n, 0);
+        for k in (0..n).rev() {
+            bits[k] = (s & 1) as u8;
+            self.path[k] = s as u8;
+            s = (s >> 1) | (self.dec(k, s) << top);
+        }
+        if let Some(rel) = rel {
+            self.sova64(n, bits, rel);
+        }
+    }
+
+    /// Soft ACS with constraints (see [`Self::detect_constrained`]): a new state's newest
+    /// bits are a_k (bit 0) and a_{k-2} (bit 2), so a constraint prunes whole states. Both
+    /// predecessors of a state carry the same penalty: decisions and metric differences are
+    /// those of the unconstrained ACS on the remaining states.
+    fn acs_cons(&mut self, y: &[f32], cons: &[i8], soft: bool) -> usize {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if self.ns >= 16 {
+            // SAFETY: AVX2 is enabled for the whole build (cfg above).
+            return unsafe {
+                match (self.ns, soft) {
+                    (16, true) => self.acs_avx2::<1, true, true>(y, cons),
+                    (32, true) => self.acs_avx2::<2, true, true>(y, cons),
+                    (64, true) => self.acs_avx2::<4, true, true>(y, cons),
+                    (_, true) => self.acs_avx2::<8, true, true>(y, cons),
+                    (16, false) => self.acs_avx2::<1, false, true>(y, cons),
+                    (32, false) => self.acs_avx2::<2, false, true>(y, cons),
+                    (64, false) => self.acs_avx2::<4, false, true>(y, cons),
+                    (_, false) => self.acs_avx2::<8, false, true>(y, cons),
+                }
+            };
+        }
+        match (self.ns, soft) {
+            (8, true) => self.acs_scalar::<8, 4, true, true>(y, cons),
+            (16, true) => self.acs_scalar::<16, 8, true, true>(y, cons),
+            (32, true) => self.acs_scalar::<32, 16, true, true>(y, cons),
+            (64, true) => self.acs_scalar::<64, 32, true, true>(y, cons),
+            (_, true) => self.acs_scalar::<128, 64, true, true>(y, cons),
+            (8, false) => self.acs_scalar::<8, 4, false, true>(y, cons),
+            (16, false) => self.acs_scalar::<16, 8, false, true>(y, cons),
+            (32, false) => self.acs_scalar::<32, 16, false, true>(y, cons),
+            (64, false) => self.acs_scalar::<64, 32, false, true>(y, cons),
+            (_, false) => self.acs_scalar::<128, 64, false, true>(y, cons),
+        }
+    }
+
+    fn detect_generic_c(&mut self, y: &[f32], bits: &mut [u8], rel: Option<&mut [f32]>, cons: Option<&[i8]>) {
         let n = y.len();
         assert!(bits.len() >= n);
         let ns = self.ns;
@@ -592,8 +690,20 @@ impl Viterbi {
                 let s1 = s0 | (1 << top);
                 let e0 = yk - self.out[(s0 << 1) | b];
                 let e1 = yk - self.out[(s1 << 1) | b];
-                let m0 = self.pm[s0] + e0 * e0;
-                let m1 = self.pm[s1] + e1 * e1;
+                let mut m0 = self.pm[s0] + e0 * e0;
+                let mut m1 = self.pm[s1] + e1 * e1;
+                if let Some(c) = cons {
+                    // predecessor bit 1 = a_{k-2}
+                    let ck = c[k];
+                    if ck >= 0 {
+                        if (b ^ ((s0 >> 1) & 1)) as i8 != ck {
+                            m0 += PRUNED;
+                        }
+                        if (b ^ ((s1 >> 1) & 1)) as i8 != ck {
+                            m1 += PRUNED;
+                        }
+                    }
+                }
                 let (m, d) = if m1 < m0 { (m1, 1u128) } else { (m0, 0u128) };
                 self.npm[nsx] = m;
                 word |= d << nsx;
@@ -717,15 +827,51 @@ mod tests {
             let s1 = v.acs(&y, true);
             let d1 = (v.surv64.clone(), v.delta.clone());
             let s2 = match v.ns {
-                8 => v.acs_scalar::<8, 4, true>(&y),
-                16 => v.acs_scalar::<16, 8, true>(&y),
-                32 => v.acs_scalar::<32, 16, true>(&y),
-                64 => v.acs_scalar::<64, 32, true>(&y),
-                _ => v.acs_scalar::<128, 64, true>(&y),
+                8 => v.acs_scalar::<8, 4, true, false>(&y, &[]),
+                16 => v.acs_scalar::<16, 8, true, false>(&y, &[]),
+                32 => v.acs_scalar::<32, 16, true, false>(&y, &[]),
+                64 => v.acs_scalar::<64, 32, true, false>(&y, &[]),
+                _ => v.acs_scalar::<128, 64, true, false>(&y, &[]),
             };
             assert_eq!(s1, s2);
             assert_eq!(d1, (v.surv64.clone(), v.delta.clone()));
         }
+    }
+
+    /// Constrained detection: the fast (SIMD / portable) paths prune states exactly like the
+    /// generic path prunes branches; known data bits are always honoured, and knowing part
+    /// of the bits removes error events in the unknown rest.
+    #[test]
+    fn constrained_detection() {
+        let targets: [&[f32]; 3] = [&[0.5, 1.0, 0.5], &[0.3, 0.7, 1.0, 0.7, 0.3], &[0.1, 0.25, 0.6, 1.0, 0.6, 0.25, 0.1]];
+        let (mut err_free, mut err_cons) = (0usize, 0usize);
+        for (seed, f) in (1u64..9).flat_map(|s| targets.iter().map(move |f| (s, *f))) {
+            let (c, a, y) = gpr_signal_f(f, 2000, 0.9, seed);
+            let n = y.len();
+            let mut v = Viterbi::new(&c, true);
+            // every other run of 24 bits known (as with ECC-confirmed bytes)
+            let cons: Vec<i8> = (0..n).map(|k| if k >= 2 && (k / 24) % 2 == 0 { (a[k] ^ a[k - 2]) as i8 } else { -1 }).collect();
+            let (mut b0, mut b1, mut b2) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+            let (mut r0, mut r1, mut r2) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+            v.detect(&y, &mut b0, Some(&mut r0));
+            v.detect_constrained(&y, &mut b1, Some(&mut r1), &cons);
+            let mut bh = vec![0u8; n];
+            v.detect_constrained(&y, &mut bh, None, &cons);
+            assert_eq!(b1, bh, "constrained soft vs hard, seed {seed}");
+            v.detect_generic_c(&y, &mut b2, Some(&mut r2), Some(&cons));
+            assert_eq!(b1, b2, "constrained fast vs generic, seed {seed}");
+            for k in 2..n {
+                if cons[k] >= 0 {
+                    assert_eq!((b1[k] ^ b1[k - 2]) as i8, cons[k], "constraint violated at {k}");
+                }
+            }
+            // error count on the unknown bits only (skip the unknown start state)
+            let unk = |b: &[u8]| (16..n).filter(|&k| cons[k] < 0 && (b[k] ^ b[k - 2]) != (a[k] ^ a[k - 2])).count();
+            err_free += unk(&b0);
+            err_cons += unk(&b1);
+        }
+        assert!(err_free > 50, "noise too low for the test: {err_free}");
+        assert!(err_cons * 10 < err_free * 9, "constraints should remove error events: {err_cons} vs {err_free}");
     }
 
     /// The i16 hard detector must lose (almost) nothing against f32: bit error rates on

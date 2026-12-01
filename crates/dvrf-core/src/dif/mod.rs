@@ -24,8 +24,14 @@
 //!   1000000000000110b (7.9) at the start of all six DCT areas; remaining bits are filled
 //!   with EOB codes (0110b) so that pass-3 overflow of other macro blocks in the segment
 //!   terminates instead of decoding garbage. Optionally mid-grey DC instead of the error code.
-//! * audio: AAUX pack -> NO INFO (FFh), samples -> audio error code 8000h (16 bit) or
-//!   800h (12 bit nonlinear, 32k-2ch), 6.4.3. Quantization taken from an AAUX SOURCE pack.
+//! * audio ([`AudioFill`]): by default samples -> 0 (silence) and the AAUX pack is copied
+//!   from a surviving block in the same position (see [`AudioCarry`]), so every frame keeps
+//!   its AAUX SOURCE pack and players / NLEs see a continuous audio track. Alternatively the
+//!   strict form: AAUX pack -> NO INFO (FFh), samples -> audio error code 8000h (16 bit) or
+//!   800h (12 bit nonlinear, 32k-2ch), 6.4.3; quantization taken from an AAUX SOURCE pack.
+//!   TODO(audio recovery): silence is a stopgap. On PAL LP captures ~55% of audio blocks
+//!   are lost (odd tracks far worse than even ones); better audio-sector recovery (and
+//!   interpolation / concealment across the clause-6 shuffle) should replace most of it.
 //! * VAUX: all FFh (NO INFO packs + reserved), 11.4.2.
 //! * subcode: data -> NO INFO pack; the ID is rebuilt from sibling SSYBs where possible,
 //!   otherwise Syb = 1111b ("no transmitting subcode ID").
@@ -174,9 +180,64 @@ pub enum VideoFill {
     Grey,
 }
 
+/// What to put into audio blocks whose data is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AudioFill {
+    /// Samples 0 (silence) and the AAUX pack rebuilt from a surviving block in the same
+    /// position, so demuxers that read the AAUX SOURCE pack of one fixed block (ffmpeg,
+    /// MediaInfo: DIF seq 0, A3) still find an audio track in every frame.
+    #[default]
+    Silence,
+    /// AAUX NO INFO + the standard audio error code (6.4.3). Strictly correct, but frames
+    /// whose seq-0 AAUX SOURCE block was lost show no audio in most software.
+    ErrorCode,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameOptions {
     pub video_fill: VideoFill,
+    pub audio_fill: AudioFill,
+}
+
+/// AAUX packs remembered across frames, for [`AudioFill::Silence`].
+///
+/// Keyed by (frame half, DIF sequence parity, audio block): the pack layout repeats on
+/// every other DIF sequence, and in 4-channel modes the two halves of a frame carry
+/// different audio blocks (CH1 / CH2) with different SOURCE packs. Within a frame any
+/// surviving sibling is used; across frames only SOURCE (50h) and SOURCE CONTROL (51h) are
+/// carried, since REC DATE / REC TIME (52h / 53h) change and a stale copy would be wrong.
+#[derive(Clone, Debug, Default)]
+pub struct AudioCarry {
+    packs: [[Option<[u8; 5]>; 9]; 4],
+}
+
+impl AudioCarry {
+    fn group(p: usize, n: usize) -> usize {
+        (p * 2 / n) * 2 + p % 2
+    }
+
+    /// True once an AAUX SOURCE pack (50h) has been seen.
+    pub fn has_source(&self) -> bool {
+        self.packs.iter().flatten().flatten().any(|p| p[0] == 0x50)
+    }
+
+    /// Back-fill an already assembled frame (built before any pack had been seen, e.g. the
+    /// damaged start of a stream): every audio block with a NO INFO pack in a position for
+    /// which a pack is now known gets that pack. Samples are left as they are.
+    pub fn patch_frame(&self, system: System, frame: &mut [u8]) {
+        let n = seqs_per_frame(system);
+        for p in 0..n {
+            let g = Self::group(p, n);
+            for a in 0..9 {
+                if let Some(pk) = self.packs[g][a] {
+                    let o = p * SEQ_BYTES + block_index(Section::Audio, a) * DIF_BLOCK_BYTES + 3;
+                    if frame[o] == 0xFF {
+                        frame[o..o + 5].copy_from_slice(&pk);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Statistics of one assembled frame.
@@ -224,6 +285,18 @@ pub fn build_frame_with(
     tracks: &[Option<&DecodedTrack>],
     system: System,
     opts: &FrameOptions,
+    out: &mut [u8],
+) -> FrameReport {
+    build_frame_carry(tracks, system, opts, &mut AudioCarry::default(), out)
+}
+
+/// [`build_frame_with`], remembering AAUX packs across frames in `carry` (use one
+/// `AudioCarry` per output stream) so frames whose every copy of a pack was lost still get it.
+pub fn build_frame_carry(
+    tracks: &[Option<&DecodedTrack>],
+    system: System,
+    opts: &FrameOptions,
+    carry: &mut AudioCarry,
     out: &mut [u8],
 ) -> FrameReport {
     let n = seqs_per_frame(system);
@@ -285,6 +358,33 @@ pub fn build_frame_with(
     rep.audio_quant = quant;
     let frame_seq = rep.seq.unwrap_or(0xF);
     let dsf: u8 = if n == 12 { 1 } else { 0 };
+
+    // AAUX packs of this frame's surviving audio blocks; cross-frame carry keeps 50h/51h only.
+    let mut frame_packs: [[Option<[u8; 5]>; 9]; 4] = [[None; 9]; 4];
+    if opts.audio_fill == AudioFill::Silence {
+        for p in 0..n {
+            let g = AudioCarry::group(p, n);
+            for a in 0..9 {
+                if let Some(row) = track(p).and_then(|t| good_row(&t.audio, a)) {
+                    if row[0] != 0xFF && frame_packs[g][a].is_none() {
+                        let pk: [u8; 5] = row[..5].try_into().unwrap();
+                        frame_packs[g][a] = Some(pk);
+                        if matches!(pk[0], 0x50 | 0x51) {
+                            carry.packs[g][a] = Some(pk);
+                        }
+                    }
+                }
+            }
+        }
+        for g in 0..4 {
+            for a in 0..9 {
+                let c = carry.packs[g][a];
+                if frame_packs[g][a].is_none() && c.is_some() {
+                    frame_packs[g][a] = c;
+                }
+            }
+        }
+    }
 
     for p in 0..n {
         let seqbuf = &mut out[p * SEQ_BYTES..(p + 1) * SEQ_BYTES];
@@ -356,7 +456,14 @@ pub fn build_frame_with(
                 Some(row) => b[3..].copy_from_slice(&row[..77]),
                 None => {
                     rep.bad_audio += 1;
-                    fill_audio_error(&mut b[3..], q12);
+                    match opts.audio_fill {
+                        AudioFill::ErrorCode => fill_audio_error(&mut b[3..], q12),
+                        AudioFill::Silence => {
+                            // TODO(audio recovery): conceal from neighbouring samples instead.
+                            b[3..8].copy_from_slice(&frame_packs[AudioCarry::group(p, n)][a].unwrap_or([0xFF; 5]));
+                            b[8..].fill(0); // 0 = silence for 16-bit linear and 12-bit nonlinear
+                        }
+                    }
                 }
             }
         }
@@ -656,7 +763,8 @@ mod tests {
         let mut refs: Vec<Option<&DecodedTrack>> = tr.iter().map(Some).collect();
         refs[7] = None;
         let mut out = vec![0u8; frame_bytes(sys)];
-        let rep = build_frame(&refs, sys, &mut out);
+        let strict = FrameOptions { audio_fill: AudioFill::ErrorCode, ..Default::default() };
+        let rep = build_frame_with(&refs, sys, &strict, &mut out);
         assert_eq!(rep.missing_tracks, 1);
         assert_eq!(rep.bad_video, 135 + 1);
         assert_eq!(rep.bad_audio, 9 + 1);
@@ -709,7 +817,47 @@ mod tests {
         assert_eq!(rep.bad_video, 1350);
         assert_eq!(rep.seq, None);
         assert_eq!(parse_dif_id(&out[7 * 80..]).seq, 0xF);
-        // 16-bit error code when quantization unknown
+        // default: silence, NO INFO pack when nothing is known
+        assert_eq!(&out[6 * 80 + 3..6 * 80 + 12], &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        // strict: 16-bit error code when quantization unknown
+        let strict = FrameOptions { audio_fill: AudioFill::ErrorCode, ..Default::default() };
+        build_frame_with(&[], sys, &strict, &mut out);
         assert_eq!(&out[6 * 80 + 8..6 * 80 + 12], &[0x80, 0x00, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn silence_fill_rebuilds_aaux() {
+        let sys = System::Sd625_50;
+        let n = 12;
+        let mut tr: Vec<DecodedTrack> = (0..n).map(|i| synth_track(i, 2)).collect();
+        for t in tr.iter_mut() {
+            t.audio.data[3][..5].copy_from_slice(&[0x50, 0xD7, 0x00, 0xE0, 0xC0]);
+            t.audio.data[4][..5].copy_from_slice(&[0x53, 1, 2, 3, 4]);
+        }
+        let blk = |o: &[u8], p: usize, a: usize| o[p * SEQ_BYTES + block_index(Section::Audio, a) * 80..][..80].to_vec();
+        let mut carry = AudioCarry::default();
+        let mut out = vec![0u8; frame_bytes(sys)];
+        let opts = FrameOptions::default();
+
+        // frame 1: seq 0 A3 lost, sibling seq 2 survives -> pack copied, samples silent
+        tr[0].audio.status[3] = RowStatus::Failed;
+        tr[0].audio.status[4] = RowStatus::Failed;
+        let refs: Vec<Option<&DecodedTrack>> = tr.iter().map(Some).collect();
+        let rep = build_frame_carry(&refs, sys, &opts, &mut carry, &mut out);
+        assert_eq!(rep.bad_audio, 2);
+        let a = blk(&out, 0, 3);
+        assert_eq!(&a[3..8], &[0x50, 0xD7, 0x00, 0xE0, 0xC0]);
+        assert!(a[8..].iter().all(|&x| x == 0));
+        assert_eq!(blk(&out, 0, 4)[3], 0x53);
+
+        // frame 2: every even seq in the first half lost A3/A4 -> 50h carried, 53h not
+        for p in (0..n / 2).step_by(2) {
+            tr[p].audio.status[3] = RowStatus::Failed;
+            tr[p].audio.status[4] = RowStatus::Failed;
+        }
+        let refs: Vec<Option<&DecodedTrack>> = tr.iter().map(Some).collect();
+        build_frame_carry(&refs, sys, &opts, &mut carry, &mut out);
+        assert_eq!(&blk(&out, 0, 3)[3..8], &[0x50, 0xD7, 0x00, 0xE0, 0xC0]);
+        assert_eq!(blk(&out, 4, 4)[3], 0xFF);
     }
 }

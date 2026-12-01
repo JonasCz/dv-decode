@@ -88,6 +88,9 @@ pub struct TrackOutput {
     /// Set on the first track of each segment: (previous, new) format. The very first
     /// segment reports `(Unknown, format)`.
     pub format_change: Option<(DetectedFormat, DetectedFormat)>,
+    /// Trick-play mode (`ReadConfig::trickplay`): every sync block of the scan decoded on
+    /// its own (blocks of several tracks; see `phy::trick`).
+    pub extra: Vec<RawSyncBlock>,
 }
 
 #[derive(Clone)]
@@ -347,6 +350,7 @@ fn finish_track(ecc: &DecodeOptions, fam: Family, index: u64, span: TrackSpan, r
         active_format: DetectedFormat::Unknown,
         segment: 0,
         format_change: None,
+        extra: Vec::new(),
     }
 }
 
@@ -363,10 +367,28 @@ fn process_job(snap: &Snap, auto: bool, valid: u32, ecc: &DecodeOptions, hpf_hz:
     let v = &buf2[job.pre..];
     let head = (job.index & 1) as usize;
     let seq = (job.index >> 1) as usize;
-    let attempt = |fam: Family| {
+    let mut extra = Vec::new();
+    let mut attempt = |fam: Family| {
         let mut rc = snap.ch[fam as usize][head].clone();
         let mut blocks = Vec::new();
-        let (rep, delta) = rc.read_track_isolated(v, &mut blocks, seq);
+        let (rep, mut delta) = {
+            let _p = crate::prof::scope(crate::prof::Stage::JobRead);
+            rc.read_track_isolated(v, &mut blocks, seq)
+        };
+        if fam == Family::Sd && rc.cfg.trickplay {
+            // also before the channel is trained: the per-block reader validates every block
+            // by its ID, and its blocks train the channel (bootstrap in trick play)
+            let n0 = rc.training_rows();
+            // statistics that absorb_training would discard are not gathered at all (same
+            // blocks, much less work at normal speed)
+            rc.no_train_stats = !delta.poor_read();
+            let rate = {
+                let _p = crate::prof::scope(crate::prof::Stage::TrickScan);
+                rc.scan_blocks(v, &mut extra)
+            };
+            rc.no_train_stats = false;
+            rc.absorb_training(&mut delta, rc.training_rows() > n0, rate);
+        }
         (rep, blocks, delta)
     };
     let prim = snap.hint;
@@ -392,6 +414,7 @@ fn process_job(snap: &Snap, auto: bool, valid: u32, ecc: &DecodeOptions, hpf_hz:
         Family::Hd2 => out.sd_score = other_score,
     }
     let _ = sc;
+    out.extra = extra;
     Done { out, delta: Some(delta), head }
 }
 
@@ -718,7 +741,11 @@ impl Decoder {
                 let vr = &v;
                 let res = run_all(self.cfg.threads > 1, tasks.into_iter().map(|(f, rc)| move || {
                     let mut blocks = Vec::new();
-                    (f, score_of(f, &rc.read_track(vr, &mut blocks)))
+                    // (only the score is used: the blocks are decoded again after training)
+                    rc.skip_redetect = true;
+                    let sc = score_of(f, &rc.read_track(vr, &mut blocks));
+                    rc.skip_redetect = false;
+                    (f, sc)
                 }).collect());
                 for (f, score) in res {
                     sc[f as usize] = score;

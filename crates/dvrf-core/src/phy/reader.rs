@@ -41,6 +41,15 @@ pub struct ReadConfig {
     pub train_dd_all: bool,
     /// Attach equalized samples / decisions to every block (analysis, crosstalk work).
     pub keep_wave: bool,
+    /// Re-detect SD blocks the product code cannot repair, with the bytes it did confirm as
+    /// detector constraints and a block-adaptive equalizer (`redetect_sector`;
+    /// `DVRF_NOREDETECT=1` disables).
+    pub ecc_redetect: bool,
+    /// ... also in the video sector (`DVRF_NOREDETECTV=1` disables only that).
+    pub ecc_redetect_video: bool,
+    /// Also decode every sync block of each scan independently (`phy::trick`, trick-play
+    /// captures); the blocks go to `TrackOutput::extra`.
+    pub trickplay: bool,
 }
 
 impl ReadConfig {
@@ -56,6 +65,9 @@ impl ReadConfig {
             train_corrected: true,
             train_dd_all: false,
             keep_wave: std::env::var("DVRF_DUMP").is_ok(),
+            ecc_redetect: std::env::var_os("DVRF_NOREDETECT").is_none(),
+            ecc_redetect_video: std::env::var_os("DVRF_NOREDETECTV").is_none(),
+            trickplay: false,
         }
     }
 }
@@ -150,11 +162,23 @@ pub struct TrackDelta {
     quality: (u32, u32),
 }
 
+impl TrackDelta {
+    /// The read found less than half of its primary-sector blocks error-free: training
+    /// gathered by further decoding is kept (see [`ReadChannel::absorb_training`]).
+    pub fn poor_read(&self) -> bool {
+        self.quality.0 * 2 < self.quality.1
+    }
+}
+
 const LEAD: isize = 12;
 
 static DBG_ANCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static DBG_LOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DBG_NOREACQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Half-width (channel bits) of the window searched to re-acquire sync after a timing jump.
+const REACQ_BITS: f64 = 60.0;
 static DBG_NOGUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DBG_TRICKREDET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// `DVRF_TWOSTEP`: resample to T/2 then equalize (reference path) instead of the fused FIR.
 static DBG_TWOSTEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -197,11 +221,28 @@ pub struct ReadChannel {
     y: Vec<f32>,
     bits: Vec<u8>,
     relb: Vec<f32>,
+    /// A-priori known precoded data bits per Viterbi step for the next `decode_block`
+    /// (empty = unconstrained), see [`Viterbi::detect_constrained`].
+    cons: Vec<i8>,
+    /// `train_on` uses only samples on known (`cons`) bits.
+    train_known_only: bool,
+    /// Constrained detection without reliabilities (first pass of the re-detection).
+    cons_hard: bool,
+    /// `decode_block` equalizes the block's T/2 samples left in `x2` by `train_on`.
+    y_from_x2: bool,
     mse_acc: (f64, usize),
     soft_now: bool,
     sector_off: [Option<f64>; 3],
     /// Train on every track (used for extra bootstrap passes).
     pub force_train: bool,
+    /// Decodes whose blocks are not output (bootstrap scoring): skip the ECC-driven
+    /// re-detection, which only improves the blocks and never changes the channel state.
+    pub skip_redetect: bool,
+    /// Decodes whose training statistics are discarded (trick-play per-block read of a scan
+    /// the normal read decoded well, see [`Self::absorb_training`]): `train_on` gathers
+    /// nothing. Everything else (the re-encoded decisions of a corrected block) is unchanged,
+    /// so the decoded blocks are identical.
+    pub no_train_stats: bool,
     /// Blocks trained after inner-RS correction (diagnostic).
     pub corrected_trained: u64,
     /// Isolated mode: no retraining / rate update at the end of a track; the deltas are
@@ -254,7 +295,7 @@ struct Guard {
 
 const GUARD_ALPHA: f64 = 0.02;
 
-fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
+pub(crate) fn bitpos(kind: SectorKind, syb: u8) -> Option<u32> {
     let s = syb as u32;
     match kind {
         SectorKind::Audio => match s {
@@ -293,7 +334,7 @@ fn on_sync_grid(kind: SectorKind, b: f64) -> bool {
     (-2.0..=n + 1.0).contains(&m) && (b - first - m * pitch).abs() < TOL
 }
 
-fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
+pub(crate) fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
     match (kind, syb) {
         (SectorKind::Subcode, _) => 12,
         (SectorKind::Main, _) => 111,
@@ -302,7 +343,7 @@ fn nbytes_of(kind: SectorKind, syb: u8) -> usize {
     }
 }
 
-fn syb_range(kind: SectorKind) -> std::ops::RangeInclusive<u8> {
+pub(crate) fn syb_range(kind: SectorKind) -> std::ops::RangeInclusive<u8> {
     match kind {
         SectorKind::Audio => 0..=16,
         SectorKind::Video => 17..=168,
@@ -361,10 +402,16 @@ impl ReadChannel {
             y: Vec::new(),
             bits: Vec::new(),
             relb: Vec::new(),
+            cons: Vec::new(),
+            train_known_only: false,
+            cons_hard: false,
+            y_from_x2: false,
             mse_acc: (0.0, 0),
             soft_now: true,
             sector_off: [None; 3],
             force_train: false,
+            skip_redetect: false,
+            no_train_stats: false,
             corrected_trained: 0,
             defer: false,
             last_training: false,
@@ -377,6 +424,63 @@ impl ReadChannel {
             boot_rejects: 0,
             guard: Guard::default(),
         }
+    }
+
+    // --- accessors for the trick-play scan reader (`phy::trick`) ---
+    pub(crate) fn is_hd2(&self) -> bool {
+        self.hd2
+    }
+    pub(crate) fn rate_now(&self) -> f64 {
+        self.rate
+    }
+    pub(crate) fn det_primary(&self) -> &SyncDetector {
+        &self.det_f
+    }
+    pub(crate) fn det_subcode(&self) -> &SyncDetector {
+        &self.det_d
+    }
+    pub(crate) fn probe_id_pub(&mut self, x: &[f32], pos: f64, r: f64, subcode: bool) -> Option<(SectorKind, u8)> {
+        self.probe_id(x, pos, r, subcode)
+    }
+    /// (pos, rate) the last refined decode settled on.
+    pub(crate) fn last_refined(&self) -> (f64, f64) {
+        self.last_pr
+    }
+    /// `decode_refined` (no training) with the audio-sector equalizer swapped in for audio.
+    pub(crate) fn decode_with_sector_eq(&mut self, x: &[f32], pos: f64, r: f64, nb: usize, kind: SectorKind, syb: u8, train: bool) -> RawSyncBlock {
+        let aux = kind == SectorKind::Audio && self.aux_enabled();
+        if aux {
+            self.swap_aux();
+        }
+        let b = self.decode_refined(x, pos, r, nb, kind, syb, train);
+        if aux {
+            self.swap_aux();
+        }
+        b
+    }
+
+    /// After [`Self::read_track_isolated`] and more decoding on the same channel (e.g.
+    /// [`Self::scan_blocks`]), when the per-track read found less than half of its
+    /// primary-sector blocks error-free (trick play: the scan is not one track): put all
+    /// training statistics gathered since into `d` (`trained`: the extra decoding trained
+    /// on blocks, so the delta counts as training), and the bit rate `rate` measured by
+    /// that decoding in place of the read's. Otherwise `d` stays as the read left it
+    /// (normal play trains exactly as without the extra decoding).
+    pub fn absorb_training(&self, d: &mut TrackDelta, trained: bool, rate: Option<f64>) {
+        if !d.poor_read() {
+            return;
+        }
+        d.trainer = (self.trainer.count > 0).then(|| self.trainer.clone());
+        d.trainer_a = (self.aux.trainer.count > 0).then(|| self.aux.trainer.clone());
+        d.training |= trained;
+        if let Some(r) = rate {
+            d.rate_obs = r;
+        }
+    }
+
+    /// Training rows gathered so far (main + audio-sector equalizer).
+    pub fn training_rows(&self) -> usize {
+        self.trainer.count + self.aux.trainer.count
     }
 
     /// Exchange the main and the audio-sector equalizer sets.
@@ -599,8 +703,12 @@ impl ReadChannel {
                 _ => &mut rep.subcode,
             };
             let mut stats = SectorStats::default();
+            // (out index, pos, rate) of this sector's blocks
+            let mut blk_at: Vec<(usize, f64, f64)> = Vec::new();
+            let sec0 = out.len();
             // phase 1: locate every expected sync block
-            let det = if kind == SectorKind::Subcode { &self.det_d } else { &self.det_f };
+            let det_owned = if kind == SectorKind::Subcode { self.det_d.clone() } else { self.det_f.clone() };
+            let det = &det_owned;
             let block_span = if kind == SectorKind::Main { 950.0 } else { 800.0 };
             let mut locs: Vec<(u8, f64, f64, f32)> = Vec::new(); // syb, bitpos, pos, score
             // flywheel: search around the fit plus the most recent measured residual,
@@ -625,8 +733,11 @@ impl ReadChannel {
                 }
                 best.0
             };
+            let reacq_off = kind == SectorKind::Subcode || debug_env(&DBG_NOREACQ, "DVRF_NOREACQ");
+            let mut reacquired = 0u32;
             for dir in [1isize, -1] {
                 let mut resid = 0.0f64;
+                let mut misses = 0u32;
                 let mut i = seed as isize;
                 if dir == -1 {
                     i -= 1;
@@ -642,15 +753,47 @@ impl ReadChannel {
                             let _p = crate::prof::scope(crate::prof::Stage::SyncScan);
                             det.best_in(x, pred - 2.5 * r, pred + 2.5 * r)
                         };
+                        let mut ok = false;
                         if let Some(SyncHit { pos, score }) = hit {
                             if score.abs() > 0.45 {
                                 found[iu] = Some((pos, score.abs()));
                                 resid = pos - (p0 + bps[iu] * r);
+                                ok = true;
+                                misses = 0;
+                            }
+                        }
+                        if !ok {
+                            misses += 1;
+                            // timing jump (seen on post-EQ testpoint captures: the read goes
+                            // on several bits off): after two misses in a row, search a wide
+                            // window and accept a hit only if its ID names this very block
+                            if misses >= 2 && !reacq_off {
+                                let _p = crate::prof::scope(crate::prof::Stage::SyncScan);
+                                let mut hs = Vec::new();
+                                det.scan(x, (pred - REACQ_BITS * r).max(0.0), (pred + REACQ_BITS * r).min(len), self.cfg.sync_thr, 40.0 * r, &mut hs);
+                                hs.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
+                                for h in hs.iter().take(6) {
+                                    if (h.pos - pred).abs() <= 2.5 * r {
+                                        continue;
+                                    }
+                                    if let Some((k2, s2)) = self.probe_id(x, h.pos, r, kind == SectorKind::Subcode) {
+                                        if k2 == kind && s2 == sybs[iu] {
+                                            found[iu] = Some((h.pos, h.score.abs()));
+                                            resid = h.pos - (p0 + bps[iu] * r);
+                                            misses = 0;
+                                            reacquired += 1;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     i += dir;
                 }
+            }
+            if reacquired > 0 && debug_env(&DBG_LOC, "DVRF_LOC") {
+                eprintln!("  {kind:?}: sync re-acquired {reacquired}x after a timing jump");
             }
             for i in 0..sybs.len() {
                 if !valid[i] {
@@ -693,12 +836,15 @@ impl ReadChannel {
                     }
                 }
                 let mut blk = self.decode_refined(x, pos, rl, nb, kind, syb, training);
-                if debug_env(&DBG_LOC, "DVRF_LOC") && kind == SectorKind::Video && syb >= 150 {
+                if debug_env(&DBG_LOC, "DVRF_LOC") && kind == SectorKind::Video && (syb >= 150 || std::env::var_os("DVRF_LOCALL").is_some()) {
                     eprintln!("  syb {syb} bp {bp} pred {:.1} pos {:.1} score {:.2} rl {:.5} id {:?} idsyb {} clean {}", p0 + bp * r, pos, score, rl, blk.id_status, blk.id[1], blk.inner_clean);
                 }
                 blk.sync_score = score;
-                if use_aux && nb == 90 {
-                    audio_at.push((out.len(), self.last_pr.0, self.last_pr.1));
+                if nb == 90 {
+                    blk_at.push((out.len(), self.last_pr.0, self.last_pr.1));
+                    if kind == SectorKind::Audio {
+                        audio_at.push((out.len(), self.last_pr.0, self.last_pr.1));
+                    }
                 }
                 if score > 0.0 {
                     stats.found += 1;
@@ -715,11 +861,22 @@ impl ReadChannel {
                 }
                 out.push(blk);
             }
+            // trick play: a video sector read that found less than a quarter of its blocks
+            // error-free is a scan across tracks, not this sector: the costly video
+            // re-detection is skipped there (the per-block reader decodes those blocks; same
+            // output on the reverse / mixed test captures, half the read time in reverse;
+            // `DVRF_TRICK_REDETECT=1` re-detects anyway)
+            let crossed = self.cfg.trickplay && kind == SectorKind::Video && stats.clean * 4 < stats.expected && !debug_env(&DBG_TRICKREDET, "DVRF_TRICK_REDETECT");
             *st = stats;
+            if use_aux && training && self.trained {
+                self.train_audio_from_ecc(x, &out[out0..], out0, &audio_at);
+            }
+            // (after the training above: training on the rows the re-detection recovers
+            // measurably hurt, LP 2026-11-25)
+            if matches!(kind, SectorKind::Audio | SectorKind::Video) && self.trained && !self.force_train && !self.skip_redetect && !crossed && self.cfg.ecc_redetect && (kind == SectorKind::Audio || self.cfg.ecc_redetect_video) {
+                self.redetect_sector(kind, x, &mut out[sec0..], sec0, &blk_at);
+            }
             if use_aux {
-                if training && self.trained {
-                    self.train_audio_from_ecc(x, &out[out0..], out0, &audio_at);
-                }
                 self.swap_aux();
             }
         }
@@ -828,6 +985,7 @@ impl ReadChannel {
     pub fn score_on(&self, tracks: &[&Vec<f32>]) -> usize {
         let mut rc = self.clone();
         rc.force_train = false;
+        rc.skip_redetect = true;
         rc.trained = true;
         rc.tracks_seen = 1; // not a training track
         let mut sc = 0;
@@ -1167,6 +1325,11 @@ impl ReadChannel {
             drop(pr);
             let _pr = crate::prof::scope(crate::prof::Stage::Equalize);
             self.design.apply_eo(&self.xe, &self.xo, n, &mut self.y);
+        } else if self.y_from_x2 && self.x2_geom.0 == start && self.x2_geom.3 == m {
+            // re-equalize the T/2 samples `train_on` interpolated for this very block (with
+            // a block-specific design: the fused interpolator+equalizer cache would miss)
+            let _pr = crate::prof::scope(crate::prof::Stage::Equalize);
+            self.design.apply(&self.x2, h, n, &mut self.y[..n]);
         } else {
             let _pr = crate::prof::scope(crate::prof::Stage::Resample);
             // AGC: mean square of the T/2 samples, predicted from the input autocorrelation
@@ -1210,7 +1373,16 @@ impl ReadChannel {
         let tp2 = std::time::Instant::now();
         self.bits.resize(n, 0);
         self.relb.resize(n, 0.0);
-        if self.cfg.soft && self.soft_now {
+        if !self.cons.is_empty() && self.cons_hard {
+            let _p = crate::prof::scope(crate::prof::Stage::ViterbiHard);
+            self.vit.detect_constrained(&self.y, &mut self.bits, None, &self.cons);
+        } else if !self.cons.is_empty() {
+            let _p = crate::prof::scope(crate::prof::Stage::ViterbiSoft);
+            self.vit.detect_constrained(&self.y, &mut self.bits, Some(&mut self.relb), &self.cons);
+            for r in self.relb.iter_mut() {
+                *r = r.min(1e3);
+            }
+        } else if self.cfg.soft && self.soft_now {
             let _p = crate::prof::scope(crate::prof::Stage::ViterbiSoft);
             self.vit.detect(&self.y, &mut self.bits, Some(&mut self.relb));
         } else {
@@ -1248,7 +1420,7 @@ impl ReadChannel {
                 })
             }),
         };
-        let rel_opt = if self.cfg.soft && self.soft_now { Some(&self.relb[j0..]) } else { None };
+        let rel_opt = if (self.cfg.soft && self.soft_now) || (!self.cons.is_empty() && !self.cons_hard) { Some(&self.relb[j0..]) } else { None };
         deframe(&self.bits[j0..], rel_opt, nbytes, &mut blk.bytes, Some(&mut blk.rel));
         let (id0, id1, idp) = (blk.bytes[2], blk.bytes[3], blk.bytes[4]);
         let idc = if nbytes == 111 { self.hd2_id_check(&mut blk) } else { ecc::id_check(id0, id1, idp) };
@@ -1385,6 +1557,180 @@ impl ReadChannel {
         }
     }
 
+    /// ECC feedback to the detector ("turbo equalization lite") for an SD audio or video
+    /// sector: product-decode the sector; for every row still bad, the bytes its column codes
+    /// confirmed, the ID and the sync are a-priori known. Re-detect the block with those
+    /// data bits as trellis constraints and with a block-adaptive equalizer fitted (LS) on
+    /// the known bits only: error events can no longer run through known bits, and the
+    /// equalizer follows the block's own channel (at the head's entry into the tape it
+    /// changes from block to block). The product decoder then gets another try, and the
+    /// bytes it confirms in that round constrain the next. Only sectors that do not decode
+    /// completely cost anything.
+    fn redetect_sector(&mut self, kind: SectorKind, x: &[f32], blocks: &mut [RawSyncBlock], base: usize, at: &[(usize, f64, f64)]) {
+        use crate::track::{DecodeOptions, RowStatus, Sector};
+        // re-detection rounds (LP: 1 round gets ~70 % of the gain, more than 3 nothing)
+        const ROUNDS: usize = 3;
+        // weight of the channel's own statistics in the per-block equalizer fit, in rows
+        // (LP audio rows recovered: 3 -> 51080, 10 -> 51273, 30 -> 50868, 100 -> 49374)
+        const ADAPT_PRIOR: f64 = 10.0;
+        let (first, rows, outer, split) = match kind {
+            SectorKind::Audio => (2u8, 14usize, ecc::RsCode::dv_audio_outer(), 11u8),
+            _ => (19u8, 149usize, ecc::RsCode::dv_video_outer(), 157u8),
+        };
+        let last = first + rows as u8 - 1;
+        let opts = DecodeOptions::default();
+        // ID0 per class (data / parity sync blocks differ in the high nibble): majority of
+        // the error-free IDs, at least two agreeing
+        let mut id0 = [None; 2];
+        for (cl, v) in id0.iter_mut().enumerate() {
+            let mut h = [0u16; 256];
+            for b in blocks.iter().filter(|b| b.kind == kind && b.id_status == IdStatus::Ok && (first..=last).contains(&b.syb) && (b.syb >= split) as usize == cl) {
+                h[b.id[0] as usize] += 1;
+            }
+            let (i, &c) = h.iter().enumerate().max_by_key(|(_, c)| **c).unwrap();
+            if c >= 2 {
+                *v = Some(i as u8);
+            }
+        }
+        let mut prev_good = usize::MAX;
+        // confirmed-byte set each row was last re-detected with (same set = same result)
+        let mut done: Vec<Option<u128>> = vec![None; rows];
+        for round in 0..ROUNDS {
+            let mut sec = Sector::new(first, rows);
+            for b in blocks.iter().filter(|b| b.kind == kind) {
+                sec.insert(b);
+            }
+            if sec.status.iter().all(|s| *s == RowStatus::Clean) {
+                return;
+            }
+            if round == 0 {
+                // cheap exit: rows the inner code cannot repair are few enough for the
+                // column code (erasures with a spare parity symbol): nothing to do here
+                let inner = ecc::RsCode::dv_inner();
+                let mut nbad = 0;
+                for i in 0..rows {
+                    if sec.status[i] == RowStatus::Failed {
+                        let mut cw = sec.data[i];
+                        if !crate::track::inner_decode(inner, &mut cw, &sec.rel[i], &opts).good() {
+                            nbad += 1;
+                        }
+                    } else if sec.status[i] == RowStatus::Missing {
+                        nbad += 1;
+                    }
+                }
+                if nbad < outer.parity() {
+                    return;
+                }
+            }
+            sec.decode(outer, &opts);
+            let good = sec.good_rows();
+            if good == rows || (round > 1 && good <= prev_good) {
+                return;
+            }
+            prev_good = good;
+            let mut any = false;
+            for &(oi, pos, r) in at {
+                let b = &blocks[oi - base];
+                if b.kind != kind || !(first..=last).contains(&b.syb) {
+                    continue;
+                }
+                let row = (b.syb - first) as usize;
+                if sec.status[row].good() || sec.status[row] == RowStatus::Missing || done[row] == Some(sec.ver[row]) {
+                    continue;
+                }
+                done[row] = Some(sec.ver[row]);
+                let mut known = [false; 90];
+                let mut val = [0u8; 90];
+                for c in 0..85 {
+                    if sec.ver[row] >> c & 1 == 1 {
+                        known[5 + c] = true;
+                        val[5 + c] = sec.data[row][c];
+                    }
+                }
+                if let Some(i0) = id0[(b.syb >= split) as usize] {
+                    val[2..5].copy_from_slice(&[i0, b.syb, ecc::id_parity(i0, b.syb)]);
+                    known[2..5].fill(true);
+                }
+                crate::format::randomizer::apply_from_pos2(&mut val[2..90]);
+                let l = self.design.target_l() as isize;
+                let j0 = (-2 - (-LEAD) - l) as usize;
+                let n = (750 + 2 * LEAD) as usize;
+                self.cons.clear();
+                self.cons.resize(n, -1);
+                let set = |k: usize, v: u8, cons: &mut Vec<i8>| {
+                    if let Some(c) = cons.get_mut(j0 + k + 2) {
+                        *c = v as i8;
+                    }
+                };
+                let pat = crate::format::SYNC_F;
+                for k in 2..17 {
+                    set(k, pat.bit(k) ^ pat.bit(k - 2), &mut self.cons);
+                }
+                for p in 2..90 {
+                    if !known[p] {
+                        continue;
+                    }
+                    let start = if p == 2 { 17 } else { (p / 3) * 25 + 1 + (p % 3) * 8 };
+                    for i in 0..8 {
+                        set(start + i, (val[p] >> (7 - i)) & 1, &mut self.cons);
+                    }
+                }
+                let soft = std::mem::replace(&mut self.soft_now, true);
+                let mut adapted = None;
+                if self.trainer.count > 0 {
+                    // decisions for the fit: only their known part is used, so hard is enough
+                    self.cons_hard = true;
+                    let _ = self.decode_block(x, pos, r, 90, kind, b.syb, false);
+                    self.cons_hard = false;
+                    // block-adaptive equalizer: LS on the samples whose bits are all known,
+                    // regularized by the current statistics scaled down to ADAPT_PRIOR rows
+                    // (`trained = false` makes `train_on` use every sample, not every 3rd)
+                    let mut tmp = self.trainer.clone();
+                    tmp.decay(ADAPT_PRIOR / self.trainer.count as f64);
+                    std::mem::swap(&mut self.trainer, &mut tmp);
+                    let shares = std::mem::replace(&mut self.aux_shares, false);
+                    let mse = self.mse_acc;
+                    let trained = std::mem::replace(&mut self.trained, false);
+                    self.train_known_only = true;
+                    self.train_on(x, n, -LEAD, l);
+                    self.train_known_only = false;
+                    self.trained = trained;
+                    self.mse_acc = mse;
+                    self.aux_shares = shares;
+                    std::mem::swap(&mut self.trainer, &mut tmp);
+                    if let Some(d) = tmp.solve() {
+                        let c = transition_to_nrz(&d.target);
+                        if c.len() - 1 == self.vit.memory() && d.target_l() as isize == l {
+                            let saved = std::mem::replace(&mut self.design, d);
+                            self.vit.set_taps(&c);
+                            self.y_from_x2 = true;
+                            adapted = Some(self.decode_block(x, pos, r, 90, kind, b.syb, false));
+                            self.y_from_x2 = false;
+                            self.vit.set_taps(&transition_to_nrz(&saved.target));
+                            self.design = saved;
+                        }
+                    }
+                }
+                let nb = match adapted {
+                    Some(nb) => nb,
+                    None => self.decode_block(x, pos, r, 90, kind, b.syb, false),
+                };
+                self.soft_now = soft;
+                self.cons.clear();
+                let b = &mut blocks[oi - base];
+                if nb.bytes[5..90] != b.bytes[5..90] {
+                    any = true;
+                }
+                b.bytes[5..90].copy_from_slice(&nb.bytes[5..90]);
+                b.rel[5..90].copy_from_slice(&nb.rel[5..90]);
+                b.inner_clean = ecc::RsCode::dv_inner().is_valid(&b.bytes[5..90]);
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
     /// Overwrite `self.bits` (from index `j0`, laid out as for `deframe`) with the NRZ
     /// sequence that encodes `bytes` (de-randomized, positions 2..nbytes), keeping the
     /// detected sync polarity and 24/25 extra bits.
@@ -1467,6 +1813,9 @@ impl ReadChannel {
 
     /// Add the just-decoded block (decisions assumed correct) to the LS trainer.
     fn train_on(&mut self, x: &[f32], n: usize, kmin: isize, l: isize) {
+        if self.no_train_stats {
+            return;
+        }
         let _p = crate::prof::scope(crate::prof::Stage::Train);
         let h = self.design.half();
         let (start, step, g, m) = self.x2_geom;
@@ -1503,8 +1852,20 @@ impl ReadChannel {
         let lc = self.design.target_l() as isize;
         let f = &self.design.target;
         let mut se = 0.0f64;
+        // rows kept (known-only mode drops the others instead of zeroing them)
+        let mut w = 0usize;
+        let known_only = self.train_known_only && !self.cons.is_empty();
         for r in 0..nrows {
             let k = lo + (r * stride) as isize;
+            if known_only {
+                // only samples whose transition window lies on a-priori known data bits
+                // (no MSE bookkeeping in this mode: it is a private per-block fit)
+                let j_hi = (k + tlh - kmin - l) as usize;
+                let j_lo = j_hi.saturating_sub(tl as usize + 1);
+                if self.cons.get(j_lo..=j_hi).is_none_or(|c| c.iter().any(|&v| v < 0)) {
+                    continue;
+                }
+            }
             for i in 0..tl {
                 tv[i as usize] = t(k + tlh - i);
             }
@@ -1521,13 +1882,16 @@ impl ReadChannel {
             }
             se += ((yk - z) as f64).powi(2);
             if batched {
-                self.train_d[r] = self.trainer.fill_row(xs, &tv[..tl as usize], &mut self.train_rows[r]);
+                self.train_d[w] = self.trainer.fill_row(xs, &tv[..tl as usize], &mut self.train_rows[w]);
             } else {
                 self.trainer.add(xs, &tv[..tl as usize]);
             }
+            w += 1;
         }
         let cnt = nrows;
         if batched {
+            self.train_rows.truncate(w);
+            self.train_d.truncate(w);
             let _p = crate::prof::scope(crate::prof::Stage::TrainAcc);
             self.trainer.add_rows(&self.train_rows, &self.train_d);
             if self.aux.active && self.aux_shares {

@@ -69,7 +69,7 @@ fn ffprobe_recognizes_ntsc_dv() {
         if f == 3 {
             refs[3] = None; // one lost track: error blocks must still decode
         }
-        let rep = dif::build_frame_with(&refs, sys, &FrameOptions { video_fill: VideoFill::ErrorCode }, &mut frame);
+        let rep = dif::build_frame_with(&refs, sys, &FrameOptions { video_fill: VideoFill::ErrorCode, ..Default::default() }, &mut frame);
         assert_eq!(rep.missing_tracks, usize::from(f == 3));
         w.write_frame(&frame).unwrap();
     }

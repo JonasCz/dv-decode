@@ -474,6 +474,7 @@ mod tests {
             active_format: DetectedFormat::Unknown,
             segment: 0,
             format_change: None,
+            extra: Vec::new(),
         }
     }
 

@@ -58,6 +58,35 @@ i16 samples (80 MSPS)
   -> DIF sequence (1 per track) -> DIF frame (10 seqs @525-60, 12 @625-50) -> .dv
 ```
 
+### Input domains (2026-11-30)
+
+The read channel expects the raw head read-back (transition/derivative domain; the GPR
+target is learned there). A capture from a deck's post-equalization testpoint (Sony DSR-1500)
+is already integrated to the NRZ/magnetization domain (bimodal histogram, ≈ ±10000 on s16):
+fed as is, syncs are found but 0 rows decode clean. Mapping it back with a difference over
+≈ one channel bit, `y[n] = (x[n] - x[n-k]) / 2`, `k = max(1, round(fs / 41.85 MHz))` (= 2 at
+80 MSPS; k = 1 was clearly worse, 1389 vs 1752/1759 complete video tracks), decodes it as well
+as a head capture (6 s PAL slice: 1752/1759 complete video, 94.4 % raw clean). The /2 keeps it in
+i16 without clipping; all downstream thresholds are relative (segmenter dip depth vs. running
+level, normalized sync correlation, adaptive EQ), so the level change is harmless.
+`phy::input` holds the `Differentiator` (state carried across chunks) and the detector; the CLI
+applies it to every sample before the decoder (`--input head|nrz|auto`, default auto).
+Auto: kurtosis E[y⁴]/E[y²]² of the ~150 kHz high-passed signal on 25 ms (2 M samples at
+80 MSPS) after `--skip`; blocks with RMS < 4 LSB are skipped (up to 16 tries, 0.25 s apart).
+Below 2.2 → nrz. Measured: testpoint 1.91; head RF 2.50 (NTSC DV), 2.97 (PAL LP), 2.80 (HDV).
+
+### Sync re-acquisition after timing jumps (2026-11-30)
+
+On the DSR-1500 testpoint capture ~60 of 18 561 tracks decoded clean up to some sync block and
+then lost everything after it: the read jumps several bits mid-track and the flywheel (±2.5 bits
+around fit + last residual) never found the sync again. After two misses in a row the flywheel
+now scans ±60 bits (`REACQ_BITS`) and takes a hit only if its ID names that very sync block
+(not subcode; `DVRF_NOREACQ=1` disables). Testpoint minute: failed video rows 4548 -> 79, video
+now identical to the deck's FireWire DV on all 1501 aligned frames; PAL LP 375 -> 81; NTSC
+unchanged. Known gap: auto input detection measures the first block with RMS >= 4 LSB, so a
+capture that starts with deck noise but no RF (transport still settling, RMS ~2700) is judged
+`head` (kurtosis ~32): use `--skip` or `--input nrz` there.
+
 ## Physical layer facts (IEC 61834-1/-2, verified on the sample capture)
 
 * Channel bit rate 41.85 Mbit/s (both systems). 525-60: 10 tracks/frame, 299.7 tracks/s
@@ -161,8 +190,15 @@ Kernel micro-benchmarks: `cargo test --release -p dvrf-core bench_ -- --ignored 
 2. Inner RS: errors-only first; if that fails, erasure-assisted (least-reliable bytes) decoding
    (GMD / Chase-style). Flag blocks that fail.
 3. Outer RS with erasures = failed inner blocks (11 erasures correctable for video).
-4. Iterate: outer-corrected bytes re-validate inner codewords.
-5. Multi-pass: TrackStore keyed by absolute track number (subcode ABST) keeps the best version of
+4. Iterate: outer-corrected bytes re-validate inner codewords. Iterative product decoding
+   (`track/mod.rs`, `DecodeOptions::turbo`): bytes a column decode confirms locate the errors
+   of a bad row (its unconfirmed bytes become erasures), every acceptance keeps ≥ 1 spare
+   parity symbol or is overrulable (t = 4 inner corrections are "weak"), column decodes do not
+   overwrite trusted rows. See "Iterative decoding and ECC feedback" below.
+5. ECC feedback to the detector (`ReadChannel::redetect_sector`, SD): blocks the product code
+   cannot repair are re-detected with the confirmed bytes, ID and sync as trellis constraints
+   and a block-adaptive equalizer fitted on those known bits; repeat with the product decoder.
+6. Multi-pass: TrackStore keyed by absolute track number (subcode ABST) keeps the best version of
    every sync block across re-reads; a pass is "done" when all tracks validate. The store can
    report which tracks / time ranges are still bad so a deck controller can rewind and retry.
 
@@ -247,6 +283,68 @@ stretches differ even where our audio passes ECC), so it is used for video cross
   2–6 need more SNR (re-capture with the deck's tracking adjusted, multi-read combining) or
   iterative soft product decoding; audio concealment (interpolating lost samples instead of
   muting) would be the audible improvement.
+
+### Iterative decoding and ECC feedback (2026-11-25)
+Diagnosis (PAL LP, offline on dumped sync blocks, `DVRF_BLKDUMP`): in the 4370 tracks whose
+audio sector failed, rows syb 2–7 are noise (~50 of 85 bytes wrong, estimated from the
+reliabilities) and syb 8 mostly: with six unreadable rows and 5 outer parity symbols the
+product code has no redundancy left (the row codes of the noise rows add none: completing the
+columns around one more correct row yields row codewords automatically). Decoder-only
+iteration therefore gains little on audio (+15 rows); the gain has to come from the detector.
+Kept (all SD; HD2 output unchanged, md5 identical):
+1. Detector re-run with ECC feedback (`redetect_sector`, after the sector's blocks are read and
+   after `train_audio_from_ecc`): product-decode the sector; if rows stay bad, re-detect each
+   bad row with a-priori known data bits — bytes confirmed by column decodes (`Sector::ver`),
+   the ID (ID0 by majority of the sector's valid IDs, ID1 = syb, IDP computed) and the sync —
+   as pruned trellis states (`Viterbi::detect_constrained`, a_k ^ a_{k-2} fixed; SIMD path,
+   bit-identical to the generic one in tests). The block gets its own equalizer: LS fit
+   (`train_on` with `train_known_only`) on the samples whose bit window is entirely known,
+   regularized by the channel's statistics scaled to 10 rows; decided hard first, then soft
+   with the fitted design. Up to 3 rounds with the product decoder; a row is re-detected only
+   when its confirmed set changed. Decision-directed block fits (all bits) hurt (−4100 rows vs
+   known-only), training the audio equalizer on the rows recovered this way hurt (raw clean
+   88.3 → 88.0 %). Video only runs when > 10 rows stay bad after inner decoding. Not run for
+   decodes whose blocks are discarded (bootstrap scoring / training passes,
+   `ReadChannel::skip_redetect`, `force_train`): it never changes the channel state.
+2. Iterative product decoder (`turbo`): column-confirmed bytes, re-decode of a bad row with
+   its ≤ 7 unconfirmed bytes as erasures (1 spare), confirmed bytes never Chase erasures.
+3. Mis-correction guards (measured against truth on noise-injected NTSC, and by replacing rows
+   2–7 of complete LP sectors with undecodable rows of failed tracks):
+   * t = 4 errors-only inner corrections (0 spare symbols, ~5e-4 false acceptance on noise)
+     only after the Chase trials, only if all 4 corrected bytes are among the 40 least
+     reliable and the row does not look like noise (≥ 40 bytes with reliability < 0.125); kept
+     as weak: a column decode that contradicts it returns the row to the data as read.
+   * 2-spare Chase trials (f + 2e = 6) are refused on noise-like rows.
+   * Column decodes never change Clean rows (as before) and change inner-corrected rows only
+     with ≥ 7 spare symbols (video); an overruled row must be a codeword again afterwards (the
+     old decoder relabelled it OuterCorrected after a single column change: at 13 dB SNR
+     ~700 wrong rows per 1000 NTSC tracks, all 1 byte off).
+   * Bytes written by a column decode with one spare symbol keep their reliability (a false
+     codeword written as certain keeps attracting later decodes of the column).
+Results (baseline = commit 6a7457b → now):
+* PAL LP full capture: video FAILED 414 → 375, complete video tracks 5916 → 5918; audio rows
+  45812 → 51295 / 82908 (+12 %), complete audio sectors 1550 → 2235 (+44 %); vs the 2002
+  reference: video DIF blocks lost 1455 → 1417, "wrong" 642 → 632 (one baseline t = 4
+  mis-correction completed into 12 wrong rows, track 1204). 25 audio DIF blocks the baseline
+  output as good were noise (column-structured garbage around t = 4 mis-corrections); now
+  replaced by plausible audio. Contributions: decoder alone −69 audio rows (t = 4 gate, of
+  which ~14–18 were baseline mis-corrections), constraints alone +744, + block-adaptive
+  known-bit equalizer +4800, video re-detection −11 failed video rows.
+* NTSC: output md5 unchanged (FAILED 0). HDV: m2t md5 unchanged.
+* Noise stress (6 seeds, 1000 tracks): NTSC 16 dB FAILED 344 → 0, 14 dB 4695 → 0, 13 dB
+  55923 → 2893, 12 dB 597944 → 419263; HDV 18 dB unchanged (28476). Wrong rows vs the
+  noise-free decode: 14 dB 42 → 0, 13 dB ~700 → 0–1 per 1000 tracks.
+* Synthetic garbage stress (LP sectors, rows 2..7 replaced): wrong rows 41 → 0 (6200 trials).
+* Cost: LP +18–20 % wall time, NTSC ≈ +3 %, HDV ±0; output identical for -j 1 / 7 / 24.
+* Switches: `DVRF_NOTURBO=1` (old product decoder), `DVRF_NOREDETECT=1` (no re-detection),
+  `DVRF_NOREDETECTV=1` (audio only), `DVRF_BLKDUMP=file` (CLI: raw SD sync blocks with
+  reliabilities, for offline decoder experiments).
+* Remaining ideas: HD2 re-detection (needs the failed blocks' samples kept until the
+  16-track ECC unit is decoded; under noise the SD gain suggests a large effect); known AAUX /
+  VAUX pack bytes as constraints (repeat across tracks; would need cross-track state through
+  `TrackDelta`); audio rows 2–7 are beyond the ECC: only more SNR (deck tracking,
+  multi-read combining) or concealment helps there. The unrecovered audio rows keep their
+  per-row status, so a concealment stage knows exactly which samples are missing.
 
 ## Determinism (2026-11-24)
 

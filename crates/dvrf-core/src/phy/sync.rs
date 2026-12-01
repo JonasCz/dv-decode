@@ -79,6 +79,75 @@ impl SyncDetector {
             return;
         }
         let xs = &x[s0..s0 + m + l - 1];
+        Self::energies(xs, l, out);
+        let mut i = 0;
+        while i + B <= m {
+            let mut acc = [0f32; B];
+            for (t, &w) in self.tmpl.iter().enumerate() {
+                let v: &[f32; B] = xs[i + t..i + t + B].try_into().unwrap();
+                for k in 0..B {
+                    acc[k] += v[k] * w;
+                }
+            }
+            for k in 0..B {
+                out[i + k] = acc[k] / (self.norm * out[i + k].max(0.0).sqrt() + 1e-12);
+            }
+            i += B;
+        }
+        for i in i..m {
+            let mut a = 0f32;
+            for (t, &w) in self.tmpl.iter().enumerate() {
+                a += xs[i + t] * w;
+            }
+            out[i] = a / (self.norm * out[i].max(0.0).sqrt() + 1e-12);
+        }
+    }
+
+    /// `corr_range` of two detectors with templates of the same length (the window energies
+    /// are shared, the samples loaded once): `out_a` / `out_b` are bit-identical to
+    /// `self.corr_range` / `other.corr_range`.
+    fn corr_range_pair(&self, other: &SyncDetector, x: &[f32], s0: usize, out_a: &mut [f32], out_b: &mut [f32]) {
+        const B: usize = 32;
+        let l = self.tmpl.len();
+        debug_assert_eq!(l, other.tmpl.len());
+        let m = out_a.len();
+        if m == 0 {
+            return;
+        }
+        let xs = &x[s0..s0 + m + l - 1];
+        Self::energies(xs, l, out_a);
+        out_b[..m].copy_from_slice(&out_a[..m]);
+        let mut i = 0;
+        while i + B <= m {
+            let mut acc_a = [0f32; B];
+            let mut acc_b = [0f32; B];
+            for (t, (&wa, &wb)) in self.tmpl.iter().zip(other.tmpl.iter()).enumerate() {
+                let v: &[f32; B] = xs[i + t..i + t + B].try_into().unwrap();
+                for k in 0..B {
+                    acc_a[k] += v[k] * wa;
+                    acc_b[k] += v[k] * wb;
+                }
+            }
+            for k in 0..B {
+                out_a[i + k] = acc_a[k] / (self.norm * out_a[i + k].max(0.0).sqrt() + 1e-12);
+                out_b[i + k] = acc_b[k] / (other.norm * out_b[i + k].max(0.0).sqrt() + 1e-12);
+            }
+            i += B;
+        }
+        for i in i..m {
+            let (mut a, mut b) = (0f32, 0f32);
+            for (t, (&wa, &wb)) in self.tmpl.iter().zip(other.tmpl.iter()).enumerate() {
+                a += xs[i + t] * wa;
+                b += xs[i + t] * wb;
+            }
+            out_a[i] = a / (self.norm * out_a[i].max(0.0).sqrt() + 1e-12);
+            out_b[i] = b / (other.norm * out_b[i].max(0.0).sqrt() + 1e-12);
+        }
+    }
+
+    /// Window energies `out[i] = sum xs[i..i + l]^2` (as f32) for `i < out.len()`.
+    fn energies(xs: &[f32], l: usize, out: &mut [f32]) {
+        let m = out.len();
         // window energies e[i] = sum x[i..i+l]^2 as running sums, 8 independent chains
         // (segments of the range) so the f64 adds pipeline / vectorize
         const C: usize = 8;
@@ -102,27 +171,6 @@ impl SyncDetector {
                     *ec -= sub * sub;
                 }
             }
-        }
-        let mut i = 0;
-        while i + B <= m {
-            let mut acc = [0f32; B];
-            for (t, &w) in self.tmpl.iter().enumerate() {
-                let v: &[f32; B] = xs[i + t..i + t + B].try_into().unwrap();
-                for k in 0..B {
-                    acc[k] += v[k] * w;
-                }
-            }
-            for k in 0..B {
-                out[i + k] = acc[k] / (self.norm * out[i + k].max(0.0).sqrt() + 1e-12);
-            }
-            i += B;
-        }
-        for i in i..m {
-            let mut a = 0f32;
-            for (t, &w) in self.tmpl.iter().enumerate() {
-                a += xs[i + t] * w;
-            }
-            out[i] = a / (self.norm * out[i].max(0.0).sqrt() + 1e-12);
         }
     }
 
@@ -177,13 +225,37 @@ impl SyncDetector {
         let c0 = lo_s - 1;
         let mut c = vec![0f32; hi_s - lo_s + 2];
         self.corr_range(x, c0, &mut c);
+        self.pick(&c, c0, lo_s, hi_s, thr, min_dist, out);
+    }
+
+    /// `self.scan(..., out_a)` and `other.scan(..., out_b)` in one pass over the samples
+    /// (same results); falls back to two scans if the templates differ in length / origin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pair(&self, other: &SyncDetector, x: &[f32], lo: f64, hi: f64, thr: f32, min_dist: f64, out_a: &mut Vec<SyncHit>, out_b: &mut Vec<SyncHit>) {
+        if self.tmpl.len() != other.tmpl.len() || self.origin != other.origin {
+            self.scan(x, lo, hi, thr, min_dist, out_a);
+            other.scan(x, lo, hi, thr, min_dist, out_b);
+            return;
+        }
+        let Some((lo_s, hi_s)) = self.range(x, lo, hi) else { return };
+        let c0 = lo_s - 1;
+        let mut ca = vec![0f32; hi_s - lo_s + 2];
+        let mut cb = vec![0f32; hi_s - lo_s + 2];
+        self.corr_range_pair(other, x, c0, &mut ca, &mut cb);
+        self.pick(&ca, c0, lo_s, hi_s, thr, min_dist, out_a);
+        other.pick(&cb, c0, lo_s, hi_s, thr, min_dist, out_b);
+    }
+
+    /// Greedy hit search of [`Self::scan`] over the correlation `c` (from sample `c0`).
+    #[allow(clippy::too_many_arguments)]
+    fn pick(&self, c: &[f32], c0: usize, lo_s: usize, hi_s: usize, thr: f32, min_dist: f64, out: &mut Vec<SyncHit>) {
         let mut s = lo_s;
         while s < hi_s {
             if c[s - c0].abs() >= thr {
                 // climb to local max within min_dist (same window as best_in(s, end))
                 let end = ((s as f64 + min_dist) as usize).min(hi_s);
                 if end > s {
-                    let h = self.best_of(&c, c0, s, end);
+                    let h = self.best_of(c, c0, s, end);
                     out.push(h);
                     s = (h.pos - self.origin as f64 + min_dist) as usize;
                     continue;
@@ -209,6 +281,30 @@ mod bench {
             assert!((v - r).abs() < 1e-5, "{i}: {v} vs {r}");
         }
     }
+    #[test]
+    fn scan_pair_matches_scans() {
+        use crate::format::SYNC_D;
+        let a = SyncDetector::new(SYNC_F, 1.911, 1.8);
+        let b = SyncDetector::new(SYNC_D, 1.911, 1.8);
+        let mut s = 7u32;
+        let x: Vec<f32> = (0..20000)
+            .map(|n| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((n as f32 * 0.37).sin() + 0.3 * (n as f32 * 1.91).cos()) * 0.7 + (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect();
+        for (lo, hi) in [(0.0, 20000.0), (100.5, 133.0), (5000.0, 5100.0), (17.0, 19990.0)] {
+            let (mut ra, mut rb, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            a.scan(&x, lo, hi, 0.3, 76.0, &mut ra);
+            b.scan(&x, lo, hi, 0.3, 76.0, &mut rb);
+            a.scan_pair(&b, &x, lo, hi, 0.3, 76.0, &mut pa, &mut pb);
+            assert!(!ra.is_empty() || hi - lo < 200.0);
+            let key = |v: &Vec<SyncHit>| v.iter().map(|h| (h.pos.to_bits(), h.score.to_bits())).collect::<Vec<_>>();
+            assert_eq!(key(&ra), key(&pa));
+            assert_eq!(key(&rb), key(&pb));
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_corr() {
