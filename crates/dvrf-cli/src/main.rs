@@ -15,6 +15,7 @@ use dvrf_io::source::{RawFileSource, SampleFormat};
 
 mod sa;
 mod trick;
+mod viz;
 
 struct Args {
     input: PathBuf,
@@ -146,6 +147,10 @@ fn parse() -> (String, Args) {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("viz") {
+        return viz::main(&argv[2..]);
+    }
     let (cmd, args) = parse();
     match cmd.as_str() {
         "analyze" => analyze(&args, None),

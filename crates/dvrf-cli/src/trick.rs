@@ -153,6 +153,56 @@ pub fn read_bytes(v: &[u8]) -> Vec<Rec> {
     out
 }
 
+/// Streaming reader of a `--trickplay` file, one scan at a time (files of any size).
+pub struct ScanReader<R: Read> {
+    r: R,
+    next: Option<Rec>,
+}
+
+impl<R: Read> ScanReader<R> {
+    pub fn new(r: R) -> Self {
+        ScanReader { r, next: None }
+    }
+
+    fn rec(&mut self) -> Option<Rec> {
+        let mut h = [0u8; SCAN_HDR + BLOCK_REC + 222];
+        self.r.read_exact(&mut h[..SCAN_HDR + BLOCK_REC]).ok()?;
+        assert_eq!(u32::from_le_bytes(h[0..4].try_into().unwrap()), MAGIC, "bad trick file");
+        let n = block_len(&h[SCAN_HDR..]);
+        if n > BLOCK_REC {
+            self.r.read_exact(&mut h[SCAN_HDR + BLOCK_REC..SCAN_HDR + n]).ok()?;
+        }
+        Some(Rec {
+            index: u64::from_le_bytes(h[4..12].try_into().unwrap()),
+            t: f64::from_le_bytes(h[12..20].try_into().unwrap()),
+            pass_abs: i32::from_le_bytes(h[20..24].try_into().unwrap()),
+            b: read_block(&h[SCAN_HDR..]),
+        })
+    }
+
+    /// Next scan: (index, start time, pass ABST, blocks).
+    pub fn next_scan(&mut self) -> Option<(u64, f64, Option<u32>, Vec<RawSyncBlock>)> {
+        let first = self.next.take().or_else(|| self.rec())?;
+        let (index, t, mut pa) = (first.index, first.t, first.pass_abs);
+        let mut v = vec![first.b];
+        loop {
+            match self.rec() {
+                Some(r) if r.index == index => {
+                    if r.pass_abs >= 0 {
+                        pa = r.pass_abs;
+                    }
+                    v.push(r.b);
+                }
+                other => {
+                    self.next = other;
+                    break;
+                }
+            }
+        }
+        Some((index, t, (pa >= 0).then_some(pa as u32), v))
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Per-track row store
 // ---------------------------------------------------------------------------------------
