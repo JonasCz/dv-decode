@@ -7,7 +7,7 @@ description: Drive the Sony DSR-1500 deck with MarvinCaptureCLI (play, stop, sea
 
 Hardware (2026-11-30):
 - **Deck:** Sony DSR-1500. Its post-EQ RF testpoint goes to Magewell Pro Capture card `--device 0`, Component Y jack. Its FireWire goes to a Pinnacle Studio 500-USB.
-- **Device ids:** `-d usb:2-1` is the 500-USB. `usb:2-3` is a 510-USB on something else; don't use it.
+- **Device:** pass the 500-USB by its serial, `-d FB82AD03128D3000` (recorded 2026-12-01). USB ids such as `usb:2-1` change with the port, so don't use them. The other box on this machine, a 510-USB (serial `0E733500128D3000`), is not the deck's. The user may name a different device later; then use theirs. To list the attached devices and their serials, run `MarvinCaptureCLI.exe --help` (the list is at the end).
 - **Tools:**
   - MarvinCaptureCLI: `C:\Users\Jonas\Desktop\MarvinCapture\build\windows-x86_64\dist\MarvinCaptureCLI.exe`
   - mwadc: `C:\Users\Jonas\Desktop\mwadc\dist\mwadc.exe`
@@ -19,9 +19,10 @@ Arguments run left to right. Transport actions return once the deck accepts them
 
 ```powershell
 $M = "C:\Users\Jonas\Desktop\MarvinCapture\build\windows-x86_64\dist\MarvinCaptureCLI.exe"
-& $M -d usb:2-1 --list-play-modes            # SPECIFIC INQUIRY of all 40 modes; does not move the tape
-& $M -d usb:2-1 --play --wait timecode=00:03:00:00 --stop
-& $M -d usb:2-1 --play-mode slow-rev-1 --wait wallclock=00:00:10 --stop
+$DEV = "FB82AD03128D3000"                     # the 500-USB's serial, or the device the user names
+& $M -d $DEV --list-play-modes            # SPECIFIC INQUIRY of all 40 modes; does not move the tape
+& $M -d $DEV --play --wait timecode=00:03:00:00 --stop
+& $M -d $DEV --play-mode slow-rev-1 --wait wallclock=00:00:10 --stop
 ```
 
 `--play-mode NAME` (case-insensitive):
@@ -51,6 +52,7 @@ Gotchas:
 - **Remote mode:** the deck must accept remote control. If PLAY comes back `REJECTED` (AV/C `c3 75`), it is in local mode; ask the user to switch it.
 - **RF muting:** the RF testpoint carries only deck noise (RMS ≈ 2700 on s16) whenever the tape is not playing. That covers threading after a stop (several seconds) and the switch between modes (about 1 s). Start the RF capture early and trim later.
 - **Timecode separator:** PAL timecode prints with `;` on this deck (it sets the drop-frame bit). Use `:` in waits anyway.
+- **Stop the tape when done:** end every deck script with `--stop`, and stop playback whenever it isn't needed (between experiments, while decoding). Don't leave the deck playing or paused. Play the whole tape through only when the user asks for it.
 - **Archival tapes:** keep tape movement small. No long winds, no eject.
 
 ## Simultaneous RF + DV capture
@@ -64,13 +66,14 @@ W=/c/Users/Jonas/Desktop/mwadc/dist/mwadc.exe
 ($W --device 0 --sample-rate 80 --in1 component-y --in1-adc ADC0 \
     --in1-file rev_rf.s16 --stop-after 00:00:34 --overwrite > rev_rf.log 2>&1 &)
 sleep 1
-$M -d usb:2-1 --overwrite --log rev_dv.log \
+DEV=FB82AD03128D3000   # the 500-USB's serial, or the device the user names
+$M -d $DEV --overwrite --log rev_dv.log \
    --play --wait wallclock=00:00:06 \
    --play-mode slow-rev-1 --capture rev05_ref.dv --wait wallclock=00:00:24 --stop
 sleep 6; tr '\r' '\n' < rev_rf.log | grep captured   # want "nothing lost"
 ```
 
-- **Plain baseline:** with the deck already playing, use `--capture base_ref.dv --wait captured=00:01:00` and mwadc `--stop-after 00:01:02`.
+- **Plain baseline:** use `--play --capture base_ref.dv --wait captured=00:01:00 --stop` and mwadc `--stop-after 00:01:15`. The RF must also cover the few seconds the deck takes to start playing; they are muted.
 - **mwadc's output:** the RF file always keeps its full length. Lost card frames are filled with the centre code and reported on stderr; check for `nothing lost`.
 - **Card frame drops:** the first short capture after the card has been idle sometimes loses card frames. Look at the log, and re-run if needed.
 - **Input level:** default gain (31) peaks around ±26,000 with almost no clipping (fraction ≈ 1e-5).
